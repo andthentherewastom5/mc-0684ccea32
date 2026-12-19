@@ -208,7 +208,9 @@ function lev(a, b) {
 function wordSeen(word, tokens, squashed) {
   if (word.length >= 5 && squashed.includes(word)) return true;
   const tol = word.length >= 9 ? 2 : word.length >= 6 ? 1 : 0;
-  return tokens.some(t => Math.abs(t.length - word.length) <= tol && lev(t, word) <= tol);
+  if (tokens.some(t => Math.abs(t.length - word.length) <= tol && lev(t, word) <= tol)) return true;
+  // a long fragment of the word also counts, for print cut off by an edge or lost in glare
+  return word.length >= 8 && tokens.some(t => t.length >= 6 && t.length >= word.length * 0.6 && word.includes(t));
 }
 function wordsFor(key) {
   const md = cfg.meds[key] || {}; const nm = medName(key);
@@ -384,7 +386,7 @@ function renderSetup() {
   if (keys.length) html += '<div style="margin-top:12px"><button class="btn" id="testread">Test with the camera</button></div>';
   html += '</div><div class="card"><h2>3. Camera and recordings</h2><label for="camsel">Camera to use</label><select id="camsel"><option value="user">Front (faces you)</option><option value="environment">Back</option></select>' +
     '<label for="keep">Keep recordings for (days)</label><input type="number" id="keep" min="1" max="90" value="' + (cfg.keepDays || 14) + '">' +
-    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings.</p></div>';
+    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 3.</p></div>';
   $('#main').innerHTML = html;
   $('#camsel').value = cfg.camera || 'user';
   $('#camsel').onchange = e => { cfg.camera = e.target.value; saveCfg(); };
@@ -407,7 +409,7 @@ let stream = null, scanning = 0, flashTimer = null;
 video.addEventListener('loadedmetadata', () => { if (video.videoWidth) video.parentElement.style.aspectRatio = video.videoWidth + ' / ' + video.videoHeight; });
 async function openCamera() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('This browser cannot open the camera. The page must be loaded over https.');
-  stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: cfg.camera || 'user', width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+  stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: cfg.camera || 'user', width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
   video.srcObject = stream; video.classList.toggle('mirror', (cfg.camera || 'user') === 'user');
   await video.play().catch(() => {});
   $('#cam').classList.add('open');
@@ -418,26 +420,45 @@ function closeCamera() {
   stream = null; video.srcObject = null;
   $('#cam').classList.remove('open'); $('#rec').hidden = true; $('#readout').textContent = ''; flash('', '');
 }
-/* Reads the area inside the dashed guide over and over; calls onMatch(key) for each medication name seen. */
+/* Grabs the area inside the dashed guide, turned by `angle`, enlarged, in grey with the contrast stretched
+   (foil strips have small, faint print that often runs sideways). */
+const SCAN_ANGLES = [0, 90, 0, 270];
+function grabFrame(angle) {
+  const vw = video.videoWidth, vh = video.videoHeight; const sx = vw * 0.06, sy = vh * 0.12, sw = vw * 0.88, sh = vh * 0.76;
+  const scale = Math.min(2, 1600 / sw); const w = Math.round(sw * scale), h = Math.round(sh * scale);
+  const turn = angle === 90 || angle === 270;
+  scanCanvas.width = turn ? h : w; scanCanvas.height = turn ? w : h;
+  const c = scanCanvas.getContext('2d', { willReadFrequently: true });
+  c.save(); c.translate(scanCanvas.width / 2, scanCanvas.height / 2); c.rotate(angle * Math.PI / 180);
+  c.imageSmoothingQuality = 'high'; c.drawImage(video, sx, sy, sw, sh, -w / 2, -h / 2, w, h); c.restore();
+  const img = c.getImageData(0, 0, scanCanvas.width, scanCanvas.height); const d = img.data; const hist = new Uint32Array(256);
+  for (let i = 0; i < d.length; i += 4) { const g = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8; d[i] = g; hist[g]++; }
+  const n = d.length / 4; let lo = 0, hi = 255, acc = 0;
+  for (; lo < 255; lo++) { acc += hist[lo]; if (acc > n * 0.02) break; }
+  acc = 0; for (; hi > 0; hi--) { acc += hist[hi]; if (acc > n * 0.02) break; }
+  const k = 255 / Math.max(40, hi - lo);
+  for (let i = 0; i < d.length; i += 4) { let g = (d[i] - lo) * k; g = g < 0 ? 0 : g > 255 ? 255 : g; d[i] = d[i + 1] = d[i + 2] = g; }
+  c.putImageData(img, 0, 0);
+}
+/* Reads the guide area over and over; calls onMatch(key) for each medication name seen.
+   Text from the last few seconds is pooled, so a two-word name can be caught a word at a time. */
 async function startScanning(onMatch, onText) {
-  const run = ++scanning; const seenAt = {};
+  const run = ++scanning; const seenAt = {}; let recent = []; let turnIdx = 0;
   $('#readout').textContent = 'Loading the text reader…';
   let w; try { w = await ocr(); } catch (e) { if (run === scanning) $('#readout').textContent = 'The text reader could not load.'; return; }
   if (run === scanning) $('#readout').textContent = '';
   while (run === scanning) {
     if (video.readyState >= 2 && video.videoWidth) {
-      const vw = video.videoWidth, vh = video.videoHeight; const sx = vw * 0.06, sy = vh * 0.12, sw = vw * 0.88, sh = vh * 0.76;
-      const scale = Math.min(1.5, 1280 / sw);
-      scanCanvas.width = Math.round(sw * scale); scanCanvas.height = Math.round(sh * scale);
-      scanCanvas.getContext('2d', { willReadFrequently: true }).drawImage(video, sx, sy, sw, sh, 0, 0, scanCanvas.width, scanCanvas.height);
+      grabFrame(SCAN_ANGLES[turnIdx++ % SCAN_ANGLES.length]);
       let text = '';
       try { text = (await w.recognize(scanCanvas)).data.text || ''; } catch (e) {}
       if (run !== scanning) break;
-      if (onText) onText(text);
       const now = Date.now();
-      for (const key of matchMeds(text)) { if (now - (seenAt[key] || 0) < 2500) { seenAt[key] = now; continue; } seenAt[key] = now; onMatch(key); }
+      recent.push({ t: now, text }); recent = recent.filter(r => now - r.t < 4000);
+      if (onText) onText(recent.map(r => r.text).join(' '));
+      for (const key of matchMeds(recent.map(r => r.text).join(' '))) { if (now - (seenAt[key] || 0) < 2500) { seenAt[key] = now; continue; } seenAt[key] = now; onMatch(key); }
     }
-    await new Promise(r => setTimeout(r, 120));
+    await new Promise(r => setTimeout(r, 80));
   }
 }
 function flash(kind, text) {
@@ -449,7 +470,7 @@ function flash(kind, text) {
 /* ---------- trying out recognition ---------- */
 async function testRecognition() {
   $('#camtitle').textContent = 'Test recognition';
-  $('#camhint').textContent = 'Hold a box inside the dashed frame with the name facing the camera. Nothing is recorded.';
+  $('#camhint').textContent = 'Hold the box or strip inside the dashed frame, close enough that the name fills a good part of it. Tilt foil strips to avoid glare. Nothing is recorded.';
   const seen = {}; const draw = () => { $('#checklist').innerHTML = Object.keys(seen).map(k => '<li class="done"><span>' + esc(medName(k)) + '</span><span class="mark">✓ recognised</span></li>').join(''); };
   draw(); $('#camdone').textContent = 'Done'; $('#camdone').disabled = false;
   const finish = () => { closeCamera(); renderSetup(); };
@@ -467,7 +488,7 @@ function drawChecklist() {
   document.querySelectorAll('[data-tick]').forEach(b => b.onclick = () => { session.items[+b.dataset.tick].scannedAt = Date.now(); afterScan(); });
   const all = session.items.every(i => i.scannedAt);
   $('#camdone').disabled = !all;
-  $('#camhint').textContent = all ? 'All confirmed. Take them now on camera, then end the session.' : 'Hold each box inside the dashed frame, name facing the camera. Recording has started.';
+  $('#camhint').textContent = all ? 'All confirmed. Take them now on camera, then end the session.' : 'Hold each box or strip inside the dashed frame, name facing the camera. Tilt foil to avoid glare. Recording has started.';
 }
 function afterScan() { drawChecklist(); }
 async function startSession(dose) {
@@ -482,7 +503,7 @@ async function startSession(dose) {
   if (window.MediaRecorder) {
     const mime = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].find(t => MediaRecorder.isTypeSupported(t));
     try {
-      recorder = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 800000 } : { videoBitsPerSecond: 800000 });
+      recorder = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 1200000 } : { videoBitsPerSecond: 1200000 });
       recorder.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
       recorder.start(1000);
     } catch (e) { recorder = null; }

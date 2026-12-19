@@ -259,10 +259,14 @@ async function purgeOldClips() {
 /* An image model turns the guide area into a fingerprint (a list of numbers). Teaching stores fingerprints
    per medication; recognising compares the live fingerprint with the stored ones. */
 const NONE = '__none__';
-let netReady = null, examples = null, looking = 0;
+let netReady = null, examples = null, looking = 0, lookMs = 0;
 function net() {
   if (!netReady) netReady = (async () => {
-    const m = await tf.loadLayersModel(new URL('vendor/tf/mobilenet/model.json', location.href).href);
+    const m = await tf.loadLayersModel('indexeddb://medcheck-net').catch(async () => {
+      const fresh = await tf.loadLayersModel(new URL('vendor/tf/mobilenet/model.json', location.href).href);
+      fresh.save('indexeddb://medcheck-net').catch(() => {});
+      return fresh;
+    });
     const f = tf.model({ inputs: m.inputs, outputs: m.getLayer('conv_pw_13_relu').output });
     tf.tidy(() => { f.predict(tf.zeros([1, 224, 224, 3])); });
     return f;
@@ -302,8 +306,8 @@ function classify(vec, valid) {
   if (!scores.length) return null;
   return { key: scores[0][0], score: scores[0][1], next: scores[1] ? scores[1][1] : 0 };
 }
-/* Looks at the guide area a few times a second; calls onMatch(key, score) once the same medication has been
-   seen three times running, clearly ahead of every other taught item and of "nothing". */
+/* Looks at the guide area continuously; calls onMatch(key, score, streak) as soon as a medication is seen with
+   high certainty, or twice running with ordinary certainty, clearly ahead of other taught items and "nothing". */
 async function startLooking(onMatch, onScore) {
   const run = ++looking; await loadExamples();
   const valid = new Set([NONE]); cfg.doses.forEach(d => d.meds.forEach(m => valid.add(m.key)));
@@ -312,14 +316,17 @@ async function startLooking(onMatch, onScore) {
   let streakKey = null, streak = 0; const seenAt = {};
   while (run === looking) {
     if (video.readyState >= 2 && video.videoWidth) {
+      const t0 = performance.now();
       let r = null; try { r = classify(await embedFrame(), valid); } catch (e) {}
+      lookMs = Math.round(performance.now() - t0);
       if (run !== looking) break;
       const ok = !!r && r.key !== NONE && r.score >= (cfg.lookMin || 0.8) && r.score - r.next >= 0.03;
       if (ok && r.key === streakKey) streak++; else { streakKey = ok ? r.key : null; streak = ok ? 1 : 0; }
       if (onScore) onScore(r, ok);
-      if (ok && streak >= 3) { const now = Date.now(); if (now - (seenAt[r.key] || 0) > 2500) onMatch(r.key, r.score); seenAt[r.key] = now; }
+      const sure = ok && r.score >= Math.min(0.97, (cfg.lookMin || 0.8) + 0.1) && r.score - r.next >= 0.1;
+      if (ok && (sure || streak >= 2)) { const now = Date.now(); if (now - (seenAt[r.key] || 0) > 2500) onMatch(r.key, r.score, streak); seenAt[r.key] = now; }
     }
-    await new Promise(r => setTimeout(r, 250));
+    await new Promise(r => setTimeout(r, 20));
   }
 }
 
@@ -464,7 +471,7 @@ async function renderSetup() {
     '<label for="keep">Keep recordings for (days)</label><input type="number" id="keep" min="1" max="90" value="' + (cfg.keepDays || 14) + '">' +
     '<label for="lookmin">How sure it must be about a look: <span id="lookminval"></span></label><input type="range" id="lookmin" min="0.6" max="0.95" step="0.01" style="width:100%">' +
     '<p class="muted">Raise this if strips are confused with each other; lower it if a taught strip is not recognised.</p>' +
-    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 4.</p></div>';
+    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 5.</p></div>';
   $('#main').innerHTML = html;
   $('#camsel').value = cfg.camera || 'user';
   $('#camsel').onchange = e => { cfg.camera = e.target.value; saveCfg(); };
@@ -524,7 +531,7 @@ function grabFrame(angle) {
 }
 /* Reads the guide area over and over; calls onMatch(key) for each medication name seen.
    Text from the last few seconds is pooled, so a two-word name can be caught a word at a time. */
-async function startScanning(onMatch, onText) {
+async function startScanning(onMatch, onText, pause) {
   const run = ++scanning; const seenAt = {}; let recent = []; let turnIdx = 0;
   $('#readout').textContent = 'Loading the text reader…';
   let w; try { w = await ocr(); } catch (e) { if (run === scanning) $('#readout').textContent = 'The text reader could not load.'; return; }
@@ -540,9 +547,11 @@ async function startScanning(onMatch, onText) {
       if (onText) onText(recent.map(r => r.text).join(' '));
       for (const key of matchMeds(recent.map(r => r.text).join(' '))) { if (now - (seenAt[key] || 0) < 2500) { seenAt[key] = now; continue; } seenAt[key] = now; onMatch(key); }
     }
-    await new Promise(r => setTimeout(r, 80));
+    await new Promise(r => setTimeout(r, pause ? pause() : 80));
   }
 }
+/* Reading text is heavy work; when every medication involved can be recognised by look, do it only now and then. */
+const textPause = keys => keys.length && keys.every(k => (cfg.meds[k] || {}).manual || countExamples(k)) ? 1500 : 80;
 function flash(kind, text) {
   const f = $('#flash'); clearTimeout(flashTimer);
   f.className = 'flash' + (text ? ' show ' + kind : ''); f.textContent = text;
@@ -560,9 +569,10 @@ async function testRecognition() {
   $('#camcancel').onclick = finish; $('#camdone').onclick = finish;
   try { await openCamera(); } catch (e) { return alert(e.message || 'Could not open the camera.'); }
   startScanning(key => { seen[key] = 'by name'; draw(); flash('ok', medName(key) + ' recognised by name'); },
-    text => { $('#readout').textContent = 'Reading: ' + (normText(text).slice(0, 160) || '(no text seen)'); });
+    text => { $('#readout').textContent = 'Reading: ' + (normText(text).slice(0, 160) || '(no text seen)'); },
+    () => textPause([...new Set(cfg.doses.flatMap(d => d.meds.map(m => m.key)))]));
   startLooking((key, score) => { seen[key] = 'by look'; draw(); flash('ok', medName(key) + ' recognised by look'); },
-    (r, ok) => { $('#lookout').textContent = lookLabel(r, ok); });
+    (r, ok) => { $('#lookout').textContent = lookLabel(r, ok) + (r ? ' · ' + lookMs + ' ms per look' : ''); });
 }
 
 /* ---------- teaching a look ---------- */
@@ -627,12 +637,12 @@ async function startSession(dose) {
     if (el > 10 * 60000) endSession(false); // stop runaway recordings
   }, 500);
   drawChecklist();
-  const onSeen = (key, how, score) => {
+  const onSeen = (key, how, score, streak) => {
     if (!session) return;
     const item = session.items.find(i => i.key === key);
     if (!item) {
       // a look-alike guess must be clearly stronger before it is reported as the wrong medication
-      if (how === 'look' && score < (cfg.lookMin || 0.8) + 0.05) return;
+      if (how === 'look' && (score < (cfg.lookMin || 0.8) + 0.05 || streak < 3)) return;
       const label = medName(key);
       if (!session.wrong.includes(label)) session.wrong.push(label);
       return flash('bad', label + ' is NOT part of this dose');
@@ -640,8 +650,8 @@ async function startSession(dose) {
     if (item.scannedAt) return;
     item.scannedAt = Date.now(); item.how = how; flash('ok', item.name + ' confirmed'); afterScan();
   };
-  startScanning(key => onSeen(key, 'name'));
-  startLooking((key, score) => onSeen(key, 'look', score));
+  startScanning(key => onSeen(key, 'name'), null, () => session ? textPause(session.items.filter(i => !i.scannedAt).map(i => i.key)) : 80);
+  startLooking((key, score, streak) => onSeen(key, 'look', score, streak));
 }
 async function endSession(complete) {
   if (!session) return;
@@ -661,7 +671,11 @@ async function endSession(complete) {
 
 /* ---------- start ---------- */
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
-purgeOldClips().catch(() => {}).then(render);
+purgeOldClips().catch(() => {}).then(render).then(() => {
+  // warm up in the background so a session starts recognising straight away
+  loadExamples().then(ex => { if (ex.length) net().catch(() => {}); }).catch(() => {});
+  if (cfg.doses.length) setTimeout(() => ocr().catch(() => {}), 1500);
+});
 setInterval(() => { if (view === 'today' && !session && !$('#cam').classList.contains('open')) renderToday(); }, 60000);
 </script>
 </body>

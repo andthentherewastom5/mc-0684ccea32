@@ -367,19 +367,90 @@ async function ghCall(method, path, body) {
   return fetch('https://api.github.com/repos/' + encodeURIComponent(owner) + '/' + encodeURIComponent(repo) + path, { method,
     headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' }, body: body ? JSON.stringify(body) : undefined });
 }
-async function syncStatus() {
-  if (!cfg.sync || !cfg.sync.token || !cfg.sync.owner || !cfg.sync.repo) return false;
-  // a copy of the app with no schedule (a different browser, say) must not wipe the status your real one saved
-  if (!cfg.doses.length) { const r = await ghCall('GET', '/actions/variables/' + STATUS_VAR); if (r.status === 401) throw new Error('GitHub did not accept the token.'); cfg.sync.error = ''; saveCfg(); return 'empty'; }
-  const value = JSON.stringify(await buildStatus());
-  let r = await ghCall('PATCH', '/actions/variables/' + STATUS_VAR, { name: STATUS_VAR, value });
-  if (r.status === 404) r = await ghCall('POST', '/actions/variables', { name: STATUS_VAR, value });
-  if (!r.ok) throw new Error(r.status === 401 ? 'GitHub did not accept the token.' : r.status === 403 || r.status === 404 ? 'The token cannot write to that repository (it needs "Variables: read and write").' : 'GitHub replied with error ' + r.status + '.');
-  cfg.sync.last = Date.now(); cfg.sync.error = ''; saveCfg(); return true;
+const ghError = r => new Error(r.status === 401 ? 'GitHub did not accept the token.' : r.status === 403 || r.status === 404 ? 'The token cannot write to that repository (it needs "Variables: read and write").' : 'GitHub replied with error ' + r.status + '.');
+async function getVar(name) {
+  const r = await ghCall('GET', '/actions/variables/' + name);
+  if (r.status === 404) return null;
+  if (!r.ok) throw ghError(r);
+  try { return JSON.parse((await r.json()).value); } catch (e) { return null; }
 }
-/* Fire-and-forget version used after every change to the log; failures are kept to show on screen. */
+async function setVar(name, obj) {
+  const value = JSON.stringify(obj);
+  let r = await ghCall('PATCH', '/actions/variables/' + name, { name, value });
+  if (r.status === 404) r = await ghCall('POST', '/actions/variables', { name, value });
+  if (!r.ok) throw ghError(r);
+}
+
+/* ----- the schedule and the dose log, shared between your devices (recordings and taught looks stay put) ----- */
+const DATA_VAR = 'MEDCHECK_DATA';
+const cfgStamp = () => cfg.cfgUpdated || (cfg.doses.length ? (cfg.createdAt || 1) : 0);
+function touchCfg() { cfg.cfgUpdated = Date.now(); saveCfg(); }
+const modOf = e => e.mod || e.endedAt || e.startedAt || 0;
+const packSession = e => ({ id: e.id, d: e.doseId, k: e.occKey, a: e.startedAt, b: e.endedAt, st: e.status === 'complete' ? 1 : 0,
+  w: e.wrong && e.wrong.length ? e.wrong : undefined, e: e.edited ? 1 : undefined, h: e.byHand ? 1 : undefined, m: modOf(e),
+  c: e.hasClip || e.remoteClip ? 1 : undefined, i: (e.items || []).map(i => [i.key, i.qty, i.scannedAt || 0]) });
+const unpackSession = r => ({ id: r.id, doseId: r.d, occKey: r.k, startedAt: r.a, endedAt: r.b, status: r.st ? 'complete' : 'abandoned', wrong: r.w || [],
+  edited: !!r.e, byHand: !!r.h, mod: r.m, hasClip: false, remoteClip: !!r.c,
+  items: (r.i || []).map(x => ({ key: x[0], name: medName(x[0]), qty: x[1], scannedAt: x[2] || null })) });
+const delSession = id => tx('sessions', 'readwrite', st => st.delete(id));
+function addTomb(id) { (cfg.tombs = cfg.tombs || []).push({ id, at: Date.now() }); saveCfg(); }
+
+/* Pull what other devices saved, merge it with this device, push the result. Returns true if this device changed. */
+async function mergeData() {
+  const remote = await getVar(DATA_VAR); let changed = false;
+  const now = Date.now(), cutoff = now - 60 * 24 * HOUR;
+  const tombs = new Map((cfg.tombs || []).map(t => [t.id, t.at]));
+  const local = await allSessions();
+  if (remote) {
+    for (const t of remote.tombs || []) if (!tombs.has(t.id)) tombs.set(t.id, t.at);
+    if ((remote.cfgUpdated || 0) > cfgStamp() && remote.scheduleText) {      // a newer schedule from another device
+      const parsed = parseSchedule(remote.scheduleText);
+      if (parsed.doses.length) {
+        cfg.scheduleText = remote.scheduleText; cfg.doses = parsed.doses; cfg.cfgUpdated = remote.cfgUpdated;
+        for (const k in remote.meds || {}) cfg.meds[k] = Object.assign(cfg.meds[k] || {}, { words: remote.meds[k].words, manual: !!remote.meds[k].manual });
+        changed = true;
+      }
+    }
+    const dis = new Set([...(cfg.dismissed || []), ...(remote.dismissed || [])]);
+    if (dis.size !== (cfg.dismissed || []).length) { cfg.dismissed = [...dis].slice(-60); changed = true; }
+    if (remote.createdAt && (!cfg.createdAt || remote.createdAt < cfg.createdAt)) cfg.createdAt = remote.createdAt;
+    const mine = new Map(local.map(e => [e.id, e]));
+    for (const r of remote.sessions || []) {
+      if (tombs.has(r.id)) continue;
+      const have = mine.get(r.id);
+      if (!have) { await putSession(unpackSession(r)); changed = true; }
+      else if ((r.m || 0) > modOf(have)) { const u = unpackSession(r); u.hasClip = have.hasClip; u.clipExpired = have.clipExpired; await putSession(u); changed = true; }
+    }
+  }
+  for (const e of local) if (tombs.has(e.id)) { await delClip(e.id); await delSession(e.id); changed = true; }   // deleted on another device
+  cfg.tombs = [...tombs].filter(([, at]) => at > cutoff).map(([id, at]) => ({ id, at })); saveCfg();
+  if (!cfg.doses.length && !remote) return changed;      // nothing here and nothing there: do not create an empty record
+  const meds = {}; for (const k in cfg.meds) meds[k] = { words: cfg.meds[k].words, manual: cfg.meds[k].manual ? 1 : undefined };
+  const out = { v: 1, cfgUpdated: cfgStamp(), createdAt: cfg.createdAt, scheduleText: cfg.scheduleText, meds, dismissed: (cfg.dismissed || []).slice(-60),
+    sessions: (await allSessions()).filter(e => e.startedAt > cutoff).sort((x, y) => x.startedAt - y.startedAt).map(packSession), tombs: cfg.tombs };
+  while (JSON.stringify(out).length > 45000 && out.sessions.length) out.sessions.shift();     // GitHub caps the size of a stored value
+  if (JSON.stringify(out) !== JSON.stringify(remote)) await setVar(DATA_VAR, out);
+  return changed;
+}
+let syncRun = null;
+function syncAll() {
+  if (!cfg.sync || !cfg.sync.token || !cfg.sync.owner || !cfg.sync.repo) return Promise.resolve(false);
+  if (!syncRun) syncRun = (async () => {
+    const changed = await mergeData();
+    if (cfg.doses.length) await setVar(STATUS_VAR, await buildStatus());
+    cfg.sync.last = Date.now(); cfg.sync.error = ''; saveCfg();
+    return changed;
+  })().finally(() => { syncRun = null; });
+  return syncRun;
+}
+/* Fire-and-forget version used after every change and on a timer; failures are kept to show on screen. */
 function syncSoon() {
-  syncStatus().catch(e => { if (cfg.sync) { cfg.sync.error = e.message || 'No connection.'; saveCfg(); } }).then(() => { const el = $('#syncline'); if (el) el.textContent = syncLine(); });
+  if (!cfg.sync || !cfg.sync.token) return;
+  syncAll().catch(e => { if (cfg.sync) { cfg.sync.error = e.message || 'No connection.'; saveCfg(); } return false; }).then(changed => {
+    const el = $('#syncline'); if (el) el.textContent = syncLine();
+    const typing = /^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement || {}).tagName || '');
+    if (changed && !session && !$('#cam').classList.contains('open') && !document.querySelector('dialog[open]') && !typing) render();
+  });
 }
 function syncLine() {
   const y = cfg.sync; if (!y || !y.token) return '';
@@ -469,7 +540,7 @@ async function renderLog() {
       if (r.missed) { html += '<tr><td>' + niceDate(r.missed.occ) + '</td><td class="num">' + r.missed.dose + '</td><td>–</td><td>–</td><td>–</td><td><span class="pill bad">Missed</span></td><td>–</td><td><button class="link" data-took="' + esc(r.missed.key) + '">Mark taken</button> · <button class="link" data-dismiss="' + esc(r.missed.key) + '">Remove</button></td></tr>'; continue; }
       const s = r.s; const st = new Date(s.startedAt);
       const status = s.status === 'complete' ? '<span class="pill ok">Taken</span>' : '<span class="pill warn">Abandoned</span>';
-      const clip = s.hasClip ? '<button class="link" data-clip="' + s.id + '">Watch</button>' : (s.clipExpired ? 'Expired' : '–');
+      const clip = s.hasClip ? '<button class="link" data-clip="' + s.id + '">Watch</button>' : (s.clipExpired ? 'Expired' : s.remoteClip ? 'On other device' : '–');
       html += '<tr><td>' + niceDate(st) + '</td><td class="num">' + esc(s.doseId) + '</td><td class="num">' + hm(st) + '</td><td class="num">' + (s.endedAt ? hm(new Date(s.endedAt)) : '–') +
         '</td><td class="num">' + (s.endedAt ? dur(s.endedAt - s.startedAt) : '–') + '</td><td>' + status + (s.wrong && s.wrong.length ? ' <span class="pill bad" title="' + esc(s.wrong.join(', ')) + '">Wrong box shown</span>' : '') + (s.edited ? ' <span class="pill">' + (s.byHand ? 'Added by hand' : 'Edited') + '</span>' : '') + '</td><td>' + clip + '</td><td><button class="link" data-edit="' + s.id + '">Edit</button> · <button class="link" data-del="' + s.id + '">Delete</button></td></tr>';
     }
@@ -484,7 +555,7 @@ async function renderLog() {
   document.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
     const e = byId[b.dataset.del];
     if (!confirm('Delete this entry' + (e.hasClip ? ' and its recording' : '') + '? This cannot be undone.')) return;
-    await delClip(e.id); await tx('sessions', 'readwrite', st => st.delete(e.id)); syncSoon(); renderLog();
+    await delClip(e.id); await delSession(e.id); addTomb(e.id); syncSoon(); renderLog();
   });
   document.querySelectorAll('[data-took]').forEach(b => b.onclick = () => { const m = rows.find(r => r.missed && r.missed.key === b.dataset.took).missed; editEntry(null, { dose: m.dose, at: m.occ }); });
   document.querySelectorAll('[data-dismiss]').forEach(b => b.onclick = () => { (cfg.dismissed = cfg.dismissed || []).push(b.dataset.dismiss); saveCfg(); syncSoon(); renderLog(); });
@@ -511,7 +582,7 @@ function editEntry(entry, preset) {
       items: dose ? dose.meds.map(m => ({ key: m.key, name: m.name, qty: m.qty, scannedAt: null, manual: true })) : [] };
     e.doseId = doseId; e.startedAt = st.getTime(); e.endedAt = en.getTime(); e.status = $('#edstatus').value; e.edited = true;
     e.occKey = dose ? occKey(dose, nearestOcc(dose, st)) : doseId + '@' + ymd(st);
-    await putSession(e); syncSoon(); $('#editdlg').close(); renderLog();
+    e.mod = Date.now(); await putSession(e); syncSoon(); $('#editdlg').close(); renderLog();
   };
   $('#editdlg').showModal();
 }
@@ -564,9 +635,9 @@ async function renderSetup() {
     '<label for="keep">Keep recordings for (days)</label><input type="number" id="keep" min="1" max="90" value="' + (cfg.keepDays || 14) + '">' +
     '<label for="lookmin">How sure it must be about a look: <span id="lookminval"></span></label><input type="range" id="lookmin" min="0.6" max="0.95" step="0.01" style="width:100%">' +
     '<p class="muted">Raise this if strips are confused with each other; lower it if a taught strip is not recognised.</p>' +
-    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 8.</p></div>';
+    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 9.</p></div>';
   const y = Object.assign(syncDefaults(), cfg.sync || {});
-  html += '<div class="card"><h2>4. Sync with your other devices</h2><p class="muted">Lets your PC and reminders know when a dose has been logged. Only dose times and logged or not are sent, to a private value on your GitHub repository. The access token is stored on this device only.</p>' +
+  html += '<div class="card"><h2>4. Sync with your other devices</h2><p class="muted">Shares your medication times and dose log between your devices, and lets your PC and reminders know when a dose has been logged. They are kept as private values on your GitHub repository. Recordings and taught looks stay on each device, and so does the access token.</p>' +
     '<label for="syowner">GitHub account</label><input type="text" id="syowner" autocapitalize="off" autocomplete="off" value="' + esc(y.owner) + '">' +
     '<label for="syrepo">Repository</label><input type="text" id="syrepo" autocapitalize="off" autocomplete="off" value="' + esc(y.repo) + '">' +
     '<label for="sytoken">Access token</label><input type="password" id="sytoken" autocomplete="off" placeholder="' + (y.token ? 'saved; paste a new one to replace it' : 'paste the token here') + '" style="width:100%;font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:8px 10px">' +
@@ -578,7 +649,7 @@ async function renderSetup() {
     cfg.sync = { owner: $('#syowner').value.trim(), repo: $('#syrepo').value.trim(), token: tok || (cfg.sync || {}).token || '' }; saveCfg();
     if (!cfg.sync.token) { $('#symsg').textContent = 'Paste an access token first.'; return; }
     $('#symsg').textContent = 'Testing…';
-    try { const res = await syncStatus(); $('#symsg').textContent = res === 'empty' ? 'Connected, but this copy of the app has no medication times, so it has nothing to send. Each browser or device keeps its own separate copy.' : 'Connected. ' + syncLine(); } catch (e) { cfg.sync.error = e.message || 'No connection.'; saveCfg(); $('#symsg').textContent = 'Not working: ' + cfg.sync.error; }
+    try { await syncAll(); if (cfg.doses.length) { await renderSetup(); $('#symsg').textContent = 'Connected. ' + syncLine(); } else $('#symsg').textContent = 'Connected, but nothing has been saved to GitHub yet. Open Med Check on the device that has your medication times and let it sync first.'; } catch (e) { cfg.sync.error = e.message || 'No connection.'; saveCfg(); $('#symsg').textContent = 'Not working: ' + cfg.sync.error; }
   };
   const off = $('#syoff'); if (off) off.onclick = () => { delete cfg.sync; saveCfg(); renderSetup(); };
   $('#camsel').value = cfg.camera || 'user';
@@ -591,13 +662,13 @@ async function renderSetup() {
     if (p.errors.length || !p.doses.length) { $('#schederr').textContent = p.errors[0] || 'Add at least one time with a medication under it.'; return; }
     cfg.scheduleText = text; cfg.doses = p.doses;
     p.doses.forEach(d => d.meds.forEach(m => { if (!cfg.meds[m.key]) cfg.meds[m.key] = { words: m.name, manual: false }; }));
-    saveCfg(); syncSoon(); renderSetup();
+    touchCfg(); syncSoon(); renderSetup();
   };
-  document.querySelectorAll('[data-words]').forEach(b => b.onchange = () => { (cfg.meds[b.dataset.words] = cfg.meds[b.dataset.words] || {}).words = b.value.trim(); saveCfg(); });
+  document.querySelectorAll('[data-words]').forEach(b => b.onchange = () => { (cfg.meds[b.dataset.words] = cfg.meds[b.dataset.words] || {}).words = b.value.trim(); touchCfg(); syncSoon(); });
   const tr = $('#testread'); if (tr) tr.onclick = testRecognition;
   document.querySelectorAll('[data-teach]').forEach(b => b.onclick = () => teachLook(b.dataset.teach, b.dataset.teach === NONE ? 'nothing' : names[b.dataset.teach]));
   document.querySelectorAll('[data-forget]').forEach(b => b.onclick = async () => { await clearExamples(b.dataset.forget); renderSetup(); });
-  document.querySelectorAll('[data-manual]').forEach(b => b.onchange = () => { (cfg.meds[b.dataset.manual] = cfg.meds[b.dataset.manual] || {}).manual = b.checked; saveCfg(); renderSetup(); });
+  document.querySelectorAll('[data-manual]').forEach(b => b.onchange = () => { (cfg.meds[b.dataset.manual] = cfg.meds[b.dataset.manual] || {}).manual = b.checked; touchCfg(); syncSoon(); renderSetup(); });
 }
 
 /* ---------- camera ---------- */
@@ -773,7 +844,7 @@ async function endSession(complete) {
   if (complete && blob && blob.size) {
     try { await putClip({ id: s.id, mime: blob.type, data: await blob.arrayBuffer() }); s.hasClip = true; } catch (e) { s.hasClip = false; }
   }
-  await putSession(s); syncSoon();
+  s.mod = Date.now(); await putSession(s); syncSoon();
   view = complete ? 'log' : 'today'; render();
 }
 
@@ -785,6 +856,8 @@ purgeOldClips().catch(() => {}).then(render).then(() => {
   if (cfg.doses.length) setTimeout(() => ocr().catch(() => {}), 1500);
   syncSoon();
 });
+setInterval(() => { if (document.visibilityState === 'visible') syncSoon(); }, 60000);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncSoon(); });
 setInterval(() => { if (view === 'today' && !session && !$('#cam').classList.contains('open')) renderToday(); }, 60000);
 </script>
 </body>

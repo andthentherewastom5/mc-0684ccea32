@@ -55,7 +55,7 @@
   ul.meds { list-style: none; margin: 10px 0 14px; padding: 0; }
   ul.meds li { padding: 3px 0; }
   ul.meds .qty { display: inline-block; min-width: 2.2em; color: var(--muted); font-variant-numeric: tabular-nums; }
-  textarea, select, input[type=number] { width: 100%; font: inherit; color: var(--text); background: var(--bg);
+  textarea, select, input[type=number], input[type=datetime-local] { width: 100%; font: inherit; color: var(--text); background: var(--bg);
     border: 1px solid var(--line); border-radius: 10px; padding: 10px; }
   textarea { min-height: 190px; font-family: ui-monospace, Consolas, monospace; font-size: 14px; }
   label { display: block; font-size: 14px; font-weight: 600; margin: 12px 0 4px; }
@@ -138,6 +138,16 @@
   <div class="row" style="margin-bottom:10px"><strong id="cliptitle"></strong><button class="btn" id="clipclose">Close</button></div>
   <video id="clipvideo" controls playsinline></video>
   <p style="margin-top:10px"><a id="clipsave" class="muted">Save a copy</a></p>
+</dialog>
+
+<dialog id="editdlg">
+  <h2 id="edittitle">Edit entry</h2>
+  <label for="eddose">Dose</label><select id="eddose"></select>
+  <label for="edstart">Started</label><input type="datetime-local" id="edstart">
+  <label for="edend">Finished</label><input type="datetime-local" id="edend">
+  <label for="edstatus">Status</label><select id="edstatus"><option value="complete">Taken</option><option value="abandoned">Abandoned</option></select>
+  <p id="ederr" class="muted" style="color:var(--bad);margin-top:10px"></p>
+  <div class="row" style="margin-top:6px"><button class="btn" id="edcancel">Cancel</button><button class="btn primary" id="edsave">Save</button></div>
 </dialog>
 
 <script src="vendor/tf/tf.min.js"></script>
@@ -394,7 +404,7 @@ async function buildLogRows() {
       const o = occAt(dose, day);
       if (o.getTime() < start || now - o < 12 * HOUR) continue;
       const key = occKey(dose, o);
-      if (!doneKeys.has(key)) rows.push({ t: o.getTime(), missed: { dose: dose.id, occ: o } });
+      if (!doneKeys.has(key) && !(cfg.dismissed || []).includes(key)) rows.push({ t: o.getTime(), missed: { dose: dose.id, occ: o, key } });
     }
   }
   return rows.sort((a, b) => b.t - a.t);
@@ -403,32 +413,68 @@ async function renderLog() {
   const rows = await buildLogRows();
   const done = rows.filter(r => r.s && r.s.status === 'complete').length;
   const missed = rows.filter(r => r.missed).length;
-  let html = '<div class="card"><div class="row"><h2 style="margin:0">Dose log</h2><button class="btn" id="csv"' + (rows.length ? '' : ' disabled') + '>Export CSV</button></div>' +
+  let html = '<div class="card"><div class="row"><h2 style="margin:0">Dose log</h2><div class="row"><button class="btn" id="addentry"' + (cfg.doses.length ? '' : ' disabled') + '>Add entry</button><button class="btn" id="csv"' + (rows.length ? '' : ' disabled') + '>Export CSV</button></div></div>' +
     '<p class="muted" style="margin-top:8px">' + done + ' taken · ' + missed + ' missed · recordings are kept for ' + (cfg.keepDays || 14) + ' days on this device.</p>';
   if (!rows.length) html += '<p class="muted">No sessions yet.</p>';
   else {
-    html += '<div class="tablewrap"><table><thead><tr><th>Date</th><th>Dose</th><th>Started</th><th>Finished</th><th>Length</th><th>Status</th><th>Recording</th></tr></thead><tbody>';
+    html += '<div class="tablewrap"><table><thead><tr><th>Date</th><th>Dose</th><th>Started</th><th>Finished</th><th>Length</th><th>Status</th><th>Recording</th><th></th></tr></thead><tbody>';
     for (const r of rows) {
-      if (r.missed) { html += '<tr><td>' + niceDate(r.missed.occ) + '</td><td class="num">' + r.missed.dose + '</td><td>–</td><td>–</td><td>–</td><td><span class="pill bad">Missed</span></td><td>–</td></tr>'; continue; }
+      if (r.missed) { html += '<tr><td>' + niceDate(r.missed.occ) + '</td><td class="num">' + r.missed.dose + '</td><td>–</td><td>–</td><td>–</td><td><span class="pill bad">Missed</span></td><td>–</td><td><button class="link" data-took="' + esc(r.missed.key) + '">Mark taken</button> · <button class="link" data-dismiss="' + esc(r.missed.key) + '">Remove</button></td></tr>'; continue; }
       const s = r.s; const st = new Date(s.startedAt);
       const status = s.status === 'complete' ? '<span class="pill ok">Taken</span>' : '<span class="pill warn">Abandoned</span>';
       const clip = s.hasClip ? '<button class="link" data-clip="' + s.id + '">Watch</button>' : (s.clipExpired ? 'Expired' : '–');
       html += '<tr><td>' + niceDate(st) + '</td><td class="num">' + esc(s.doseId) + '</td><td class="num">' + hm(st) + '</td><td class="num">' + (s.endedAt ? hm(new Date(s.endedAt)) : '–') +
-        '</td><td class="num">' + (s.endedAt ? dur(s.endedAt - s.startedAt) : '–') + '</td><td>' + status + (s.wrong && s.wrong.length ? ' <span class="pill bad" title="' + esc(s.wrong.join(', ')) + '">Wrong box shown</span>' : '') + '</td><td>' + clip + '</td></tr>';
+        '</td><td class="num">' + (s.endedAt ? dur(s.endedAt - s.startedAt) : '–') + '</td><td>' + status + (s.wrong && s.wrong.length ? ' <span class="pill bad" title="' + esc(s.wrong.join(', ')) + '">Wrong box shown</span>' : '') + (s.edited ? ' <span class="pill">' + (s.byHand ? 'Added by hand' : 'Edited') + '</span>' : '') + '</td><td>' + clip + '</td><td><button class="link" data-edit="' + s.id + '">Edit</button> · <button class="link" data-del="' + s.id + '">Delete</button></td></tr>';
     }
     html += '</tbody></table></div>';
   }
   $('#main').innerHTML = html + '</div>';
   const csv = $('#csv'); if (csv) csv.onclick = () => exportCsv(rows);
   document.querySelectorAll('[data-clip]').forEach(b => b.onclick = () => showClip(b.dataset.clip));
+  const byId = {}; rows.forEach(r => { if (r.s) byId[r.s.id] = r.s; });
+  $('#addentry').onclick = () => editEntry(null, {});
+  document.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => editEntry(byId[b.dataset.edit], {}));
+  document.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
+    const e = byId[b.dataset.del];
+    if (!confirm('Delete this entry' + (e.hasClip ? ' and its recording' : '') + '? This cannot be undone.')) return;
+    await delClip(e.id); await tx('sessions', 'readwrite', st => st.delete(e.id)); renderLog();
+  });
+  document.querySelectorAll('[data-took]').forEach(b => b.onclick = () => { const m = rows.find(r => r.missed && r.missed.key === b.dataset.took).missed; editEntry(null, { dose: m.dose, at: m.occ }); });
+  document.querySelectorAll('[data-dismiss]').forEach(b => b.onclick = () => { (cfg.dismissed = cfg.dismissed || []).push(b.dataset.dismiss); saveCfg(); renderLog(); });
+}
+/* Edit a logged entry, or add one by hand (entry === null). Changed entries are marked so the log stays honest. */
+const toInput = d => ymd(d) + 'T' + hm(d);
+function editEntry(entry, preset) {
+  const doseIds = cfg.doses.map(d => d.id); if (entry && !doseIds.includes(entry.doseId)) doseIds.push(entry.doseId);
+  $('#edittitle').textContent = entry ? 'Edit entry' : 'Add entry';
+  $('#eddose').innerHTML = doseIds.map(id => '<option>' + esc(id) + '</option>').join('');
+  const start = entry ? new Date(entry.startedAt) : new Date(preset.at || Date.now());
+  const end = entry ? new Date(entry.endedAt || entry.startedAt) : new Date(start.getTime() + 60000);
+  $('#eddose').value = entry ? entry.doseId : (preset.dose || doseIds[0]);
+  $('#edstart').value = toInput(start); $('#edend').value = toInput(end);
+  $('#edstatus').value = entry ? entry.status : 'complete'; $('#ederr').textContent = '';
+  $('#edcancel').onclick = () => $('#editdlg').close();
+  $('#edsave').onclick = async () => {
+    const st = new Date($('#edstart').value), en = new Date($('#edend').value), doseId = $('#eddose').value;
+    if (isNaN(st) || isNaN(en)) { $('#ederr').textContent = 'Enter both a start and a finish time.'; return; }
+    if (en < st) { $('#ederr').textContent = 'The finish time is before the start time.'; return; }
+    if (st > Date.now() + 60000) { $('#ederr').textContent = 'The start time is in the future.'; return; }
+    const dose = cfg.doses.find(d => d.id === doseId);
+    const e = entry || { id: String(Date.now()), hasClip: false, wrong: [], byHand: true,
+      items: dose ? dose.meds.map(m => ({ key: m.key, name: m.name, qty: m.qty, scannedAt: null, manual: true })) : [] };
+    e.doseId = doseId; e.startedAt = st.getTime(); e.endedAt = en.getTime(); e.status = $('#edstatus').value; e.edited = true;
+    e.occKey = dose ? occKey(dose, nearestOcc(dose, st)) : doseId + '@' + ymd(st);
+    await putSession(e); $('#editdlg').close(); renderLog();
+  };
+  $('#editdlg').showModal();
 }
 function exportCsv(rows) {
   const q = v => '"' + String(v).replace(/"/g, '""') + '"';
-  const lines = ['Date,Dose,Started,Finished,Status,Medication scanned,Wrong box shown'];
+  const lines = ['Date,Dose,Started,Finished,Status,Medication scanned,Wrong box shown,Changed by hand'];
   for (const r of rows) {
-    if (r.missed) lines.push([ymd(r.missed.occ), r.missed.dose, '', '', 'Missed', '', ''].map(q).join(','));
+    if (r.missed) lines.push([ymd(r.missed.occ), r.missed.dose, '', '', 'Missed', '', '', ''].map(q).join(','));
     else { const s = r.s; lines.push([ymd(new Date(s.startedAt)), s.doseId, new Date(s.startedAt).toISOString(), s.endedAt ? new Date(s.endedAt).toISOString() : '', s.status === 'complete' ? 'Taken' : 'Abandoned',
-      s.items.filter(i => i.scannedAt).map(i => i.qty + ' x ' + i.name).join('; '), (s.wrong || []).join('; ')].map(q).join(',')); }
+      s.items.filter(i => i.scannedAt).map(i => i.qty + ' x ' + i.name).join('; '), (s.wrong || []).join('; '), s.byHand ? 'Added by hand' : s.edited ? 'Edited' : ''].map(q).join(',')); }
   }
   const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/csv' }));
   a.download = 'medication-log-' + ymd(new Date()) + '.csv'; a.click();
@@ -438,7 +484,7 @@ async function showClip(id) {
   const c = await getClip(id); if (!c) return alert('That recording is no longer stored.');
   if (clipUrl) URL.revokeObjectURL(clipUrl);
   clipUrl = URL.createObjectURL(new Blob([c.data], { type: c.mime || 'video/mp4' }));
-  const st = new Date(+id);
+  const ent = (await allSessions()).find(x => x.id === id); const st = new Date(ent ? ent.startedAt : +id);
   $('#cliptitle').textContent = niceDate(st) + ' ' + hm(st);
   $('#clipvideo').src = clipUrl;
   const a = $('#clipsave'); a.href = clipUrl; a.download = 'dose-' + ymd(st) + '-' + hm(st).replace(':', '') + ((c.mime || '').includes('webm') ? '.webm' : '.mp4');
@@ -471,7 +517,7 @@ async function renderSetup() {
     '<label for="keep">Keep recordings for (days)</label><input type="number" id="keep" min="1" max="90" value="' + (cfg.keepDays || 14) + '">' +
     '<label for="lookmin">How sure it must be about a look: <span id="lookminval"></span></label><input type="range" id="lookmin" min="0.6" max="0.95" step="0.01" style="width:100%">' +
     '<p class="muted">Raise this if strips are confused with each other; lower it if a taught strip is not recognised.</p>' +
-    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 5.</p></div>';
+    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 6.</p></div>';
   $('#main').innerHTML = html;
   $('#camsel').value = cfg.camera || 'user';
   $('#camsel').onchange = e => { cfg.camera = e.target.value; saveCfg(); };

@@ -124,6 +124,7 @@
       <h2 id="camtitle"></h2>
       <p class="muted" id="camhint"></p>
       <ul class="check" id="checklist"></ul>
+      <p class="muted" id="lookout"></p>
       <p class="muted" id="readout"></p>
       <div class="camactions">
         <button class="btn" id="camcancel">Cancel</button>
@@ -139,6 +140,7 @@
   <p style="margin-top:10px"><a id="clipsave" class="muted">Save a copy</a></p>
 </dialog>
 
+<script src="vendor/tf/tf.min.js"></script>
 <script src="vendor/tess/tesseract.min.js"></script>
 <script>
 'use strict';
@@ -228,8 +230,8 @@ function matchMeds(text) {
 let dbp = null;
 function db() {
   if (!dbp) dbp = new Promise((res, rej) => {
-    const r = indexedDB.open('medcheck', 1);
-    r.onupgradeneeded = () => { r.result.createObjectStore('sessions', { keyPath: 'id' }); r.result.createObjectStore('clips', { keyPath: 'id' }); };
+    const r = indexedDB.open('medcheck', 2);
+    r.onupgradeneeded = () => { for (const name of ['sessions', 'clips', 'examples']) if (!r.result.objectStoreNames.contains(name)) r.result.createObjectStore(name, { keyPath: 'id' }); };
     r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
   });
   return dbp;
@@ -250,6 +252,74 @@ async function purgeOldClips() {
   const cutoff = Date.now() - (cfg.keepDays || 14) * 24 * HOUR;
   for (const s of await allSessions()) {
     if (s.hasClip && s.startedAt < cutoff) { await delClip(s.id); s.hasClip = false; s.clipExpired = true; await putSession(s); }
+  }
+}
+
+/* ---------- recognising by look (taught by example, on this device) ---------- */
+/* An image model turns the guide area into a fingerprint (a list of numbers). Teaching stores fingerprints
+   per medication; recognising compares the live fingerprint with the stored ones. */
+const NONE = '__none__';
+let netReady = null, examples = null, looking = 0;
+function net() {
+  if (!netReady) netReady = (async () => {
+    const m = await tf.loadLayersModel(new URL('vendor/tf/mobilenet/model.json', location.href).href);
+    const f = tf.model({ inputs: m.inputs, outputs: m.getLayer('conv_pw_13_relu').output });
+    tf.tidy(() => { f.predict(tf.zeros([1, 224, 224, 3])); });
+    return f;
+  })();
+  netReady.catch(() => { netReady = null; });
+  return netReady;
+}
+const lookCanvas = document.createElement('canvas'); lookCanvas.width = lookCanvas.height = 224;
+async function embedFrame() {
+  const f = await net(); const vw = video.videoWidth, vh = video.videoHeight;
+  lookCanvas.getContext('2d', { willReadFrequently: true }).drawImage(video, vw * 0.08, vh * 0.15, vw * 0.84, vh * 0.70, 0, 0, 224, 224);
+  const t = tf.tidy(() => f.predict(tf.browser.fromPixels(lookCanvas).toFloat().div(127.5).sub(1).expandDims(0)).mean([1, 2]).squeeze());
+  const v = await t.data(); t.dispose();
+  let n = 0; for (const x of v) n += x * x; n = Math.sqrt(n) || 1;
+  return Float32Array.from(v, x => x / n);
+}
+async function loadExamples() { if (!examples) examples = await tx('examples', 'readonly', st => st.getAll()); return examples; }
+async function addExample(key, vec) {
+  const e = { id: key + '#' + Date.now() + '#' + Math.random().toString(36).slice(2, 7), key, vec };
+  await tx('examples', 'readwrite', st => st.put(e)); (await loadExamples()).push(e);
+}
+async function clearExamples(key) {
+  const all = await loadExamples();
+  for (const e of all.filter(e => e.key === key)) await tx('examples', 'readwrite', st => st.delete(e.id));
+  examples = all.filter(e => e.key !== key);
+}
+const countExamples = key => (examples || []).filter(e => e.key === key).length;
+/* Best-matching taught item for a fingerprint: its key, how close (0..1), and how close the runner-up was. */
+function classify(vec, valid) {
+  const by = {};
+  for (const e of examples || []) {
+    if (!valid.has(e.key)) continue;
+    let d = 0; for (let i = 0; i < vec.length; i++) d += vec[i] * e.vec[i];
+    (by[e.key] = by[e.key] || []).push(d);
+  }
+  const scores = Object.entries(by).map(([k, a]) => { a.sort((x, y) => y - x); return [k, (a[0] + (a.length > 1 ? a[1] : a[0])) / 2]; }).sort((x, y) => y[1] - x[1]);
+  if (!scores.length) return null;
+  return { key: scores[0][0], score: scores[0][1], next: scores[1] ? scores[1][1] : 0 };
+}
+/* Looks at the guide area a few times a second; calls onMatch(key, score) once the same medication has been
+   seen three times running, clearly ahead of every other taught item and of "nothing". */
+async function startLooking(onMatch, onScore) {
+  const run = ++looking; await loadExamples();
+  const valid = new Set([NONE]); cfg.doses.forEach(d => d.meds.forEach(m => valid.add(m.key)));
+  if (!examples.some(e => e.key !== NONE && valid.has(e.key))) return;
+  try { await net(); } catch (e) { return; }
+  let streakKey = null, streak = 0; const seenAt = {};
+  while (run === looking) {
+    if (video.readyState >= 2 && video.videoWidth) {
+      let r = null; try { r = classify(await embedFrame(), valid); } catch (e) {}
+      if (run !== looking) break;
+      const ok = !!r && r.key !== NONE && r.score >= (cfg.lookMin || 0.8) && r.score - r.next >= 0.03;
+      if (ok && r.key === streakKey) streak++; else { streakKey = ok ? r.key : null; streak = ok ? 1 : 0; }
+      if (onScore) onScore(r, ok);
+      if (ok && streak >= 3) { const now = Date.now(); if (now - (seenAt[r.key] || 0) > 2500) onMatch(r.key, r.score); seenAt[r.key] = now; }
+    }
+    await new Promise(r => setTimeout(r, 250));
   }
 }
 
@@ -369,27 +439,37 @@ async function showClip(id) {
 }
 $('#clipclose').onclick = () => { $('#clipvideo').pause(); $('#clipdlg').close(); };
 
-function renderSetup() {
+async function renderSetup() {
+  await loadExamples();
   const names = {}; cfg.doses.forEach(d => d.meds.forEach(m => { names[m.key] = m.name; }));
   let html = '<div class="card"><h2>1. Medication times</h2><p class="muted">One time per block, then one medication per line with its quantity.</p>' +
     '<textarea id="sched" placeholder="' + esc(EXAMPLE) + '">' + esc(cfg.scheduleText) + '</textarea>' +
     '<p id="schederr" class="muted" style="color:var(--bad)"></p><button class="btn primary" id="savesched">Save times</button></div>';
-  html += '<div class="card"><h2>2. What to look for on the packaging</h2><p class="muted">The app reads the printed name on each box. If your box shows a different name, add it after a comma, for example "generic name, brand name". Barcodes are not used.</p>';
+  html += '<div class="card"><h2>2. What to look for on the packaging</h2><p class="muted">A medication is confirmed when the app either reads its printed name (best for boxes) or recognises its look (best for foil strips). For names, add alternatives after a comma. For looks, press Teach look and show the strip; teach it again when the strip looks different, such as part-used or a new brand.</p>';
   const keys = Object.keys(names);
   if (!keys.length) html += '<p class="muted">Save your medication times first.</p>';
   for (const k of keys) {
     const md = cfg.meds[k] || {};
     html += '<div class="medrow"><div style="flex:1;min-width:200px"><strong>' + esc(names[k]) + '</strong>' +
       '<input type="text" data-words="' + esc(k) + '" value="' + esc(md.words || names[k]) + '" style="margin-top:6px"' + (md.manual ? ' disabled' : '') + '></div>' +
-      '<div class="actions"><label style="margin:0;font-weight:400"><input type="checkbox" data-manual="' + esc(k) + '"' + (md.manual ? ' checked' : '') + '> confirm by tapping instead</label></div></div>';
+      '<div class="actions"><button class="btn" data-teach="' + esc(k) + '">Teach look</button>' +
+      (countExamples(k) ? '<span class="pill ok">' + countExamples(k) + ' looks</span><button class="link" data-forget="' + esc(k) + '">Clear</button>' : '<span class="pill">not taught</span>') +
+      '<label style="margin:0;font-weight:400"><input type="checkbox" data-manual="' + esc(k) + '"' + (md.manual ? ' checked' : '') + '> confirm by tapping instead</label></div></div>';
   }
+  if (keys.length) html += '<div class="medrow"><div style="flex:1;min-width:200px"><strong>Nothing (what to ignore)</strong><br><span class="muted">Teach the empty frame, your hand and your face, so they are not mistaken for a strip.</span></div>' +
+    '<div class="actions"><button class="btn" data-teach="' + NONE + '">Teach look</button>' +
+    (countExamples(NONE) ? '<span class="pill ok">' + countExamples(NONE) + ' looks</span><button class="link" data-forget="' + NONE + '">Clear</button>' : '<span class="pill warn">not taught</span>') + '</div></div>';
   if (keys.length) html += '<div style="margin-top:12px"><button class="btn" id="testread">Test with the camera</button></div>';
   html += '</div><div class="card"><h2>3. Camera and recordings</h2><label for="camsel">Camera to use</label><select id="camsel"><option value="user">Front (faces you)</option><option value="environment">Back</option></select>' +
     '<label for="keep">Keep recordings for (days)</label><input type="number" id="keep" min="1" max="90" value="' + (cfg.keepDays || 14) + '">' +
-    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 3.</p></div>';
+    '<label for="lookmin">How sure it must be about a look: <span id="lookminval"></span></label><input type="range" id="lookmin" min="0.6" max="0.95" step="0.01" style="width:100%">' +
+    '<p class="muted">Raise this if strips are confused with each other; lower it if a taught strip is not recognised.</p>' +
+    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 4.</p></div>';
   $('#main').innerHTML = html;
   $('#camsel').value = cfg.camera || 'user';
   $('#camsel').onchange = e => { cfg.camera = e.target.value; saveCfg(); };
+  const lm = $('#lookmin'); lm.value = cfg.lookMin || 0.8; $('#lookminval').textContent = Math.round(lm.value * 100) + '%';
+  lm.oninput = () => { cfg.lookMin = +lm.value; $('#lookminval').textContent = Math.round(lm.value * 100) + '%'; saveCfg(); };
   $('#keep').onchange = e => { cfg.keepDays = Math.min(90, Math.max(1, +e.target.value || 14)); saveCfg(); };
   $('#savesched').onclick = () => {
     const text = $('#sched').value; const p = parseSchedule(text);
@@ -400,6 +480,8 @@ function renderSetup() {
   };
   document.querySelectorAll('[data-words]').forEach(b => b.onchange = () => { (cfg.meds[b.dataset.words] = cfg.meds[b.dataset.words] || {}).words = b.value.trim(); saveCfg(); });
   const tr = $('#testread'); if (tr) tr.onclick = testRecognition;
+  document.querySelectorAll('[data-teach]').forEach(b => b.onclick = () => teachLook(b.dataset.teach, b.dataset.teach === NONE ? 'nothing' : names[b.dataset.teach]));
+  document.querySelectorAll('[data-forget]').forEach(b => b.onclick = async () => { await clearExamples(b.dataset.forget); renderSetup(); });
   document.querySelectorAll('[data-manual]').forEach(b => b.onchange = () => { (cfg.meds[b.dataset.manual] = cfg.meds[b.dataset.manual] || {}).manual = b.checked; saveCfg(); renderSetup(); });
 }
 
@@ -415,10 +497,10 @@ async function openCamera() {
   $('#cam').classList.add('open');
 }
 function closeCamera() {
-  scanning++;
+  scanning++; looking++;
   if (stream) stream.getTracks().forEach(t => t.stop());
   stream = null; video.srcObject = null;
-  $('#cam').classList.remove('open'); $('#rec').hidden = true; $('#readout').textContent = ''; flash('', '');
+  $('#cam').classList.remove('open'); $('#rec').hidden = true; $('#readout').textContent = ''; $('#lookout').textContent = ''; flash('', '');
 }
 /* Grabs the area inside the dashed guide, turned by `angle`, enlarged, in grey with the contrast stretched
    (foil strips have small, faint print that often runs sideways). */
@@ -468,16 +550,47 @@ function flash(kind, text) {
 }
 
 /* ---------- trying out recognition ---------- */
+const lookLabel = (r, ok) => !r ? '' : 'Looks like: ' + (r.key === NONE ? 'nothing' : medName(r.key)) + ' (' + Math.round(r.score * 100) + '%)' + (ok || r.key === NONE ? '' : ', not sure enough');
 async function testRecognition() {
   $('#camtitle').textContent = 'Test recognition';
-  $('#camhint').textContent = 'Hold the box or strip inside the dashed frame, close enough that the name fills a good part of it. Tilt foil strips to avoid glare. Nothing is recorded.';
-  const seen = {}; const draw = () => { $('#checklist').innerHTML = Object.keys(seen).map(k => '<li class="done"><span>' + esc(medName(k)) + '</span><span class="mark">✓ recognised</span></li>').join(''); };
-  draw(); $('#camdone').textContent = 'Done'; $('#camdone').disabled = false;
+  $('#camhint').textContent = 'Hold a box or strip inside the dashed frame. Tilt foil strips to avoid glare. Nothing is recorded.';
+  const seen = {}; const draw = () => { $('#checklist').innerHTML = Object.keys(seen).map(k => '<li class="done"><span>' + esc(medName(k)) + '</span><span class="mark">✓ ' + seen[k] + '</span></li>').join(''); };
+  draw(); $('#camcancel').textContent = 'Cancel'; $('#camdone').textContent = 'Done'; $('#camdone').disabled = false;
   const finish = () => { closeCamera(); renderSetup(); };
   $('#camcancel').onclick = finish; $('#camdone').onclick = finish;
   try { await openCamera(); } catch (e) { return alert(e.message || 'Could not open the camera.'); }
-  startScanning(key => { seen[key] = 1; draw(); flash('ok', medName(key) + ' recognised'); },
+  startScanning(key => { seen[key] = 'by name'; draw(); flash('ok', medName(key) + ' recognised by name'); },
     text => { $('#readout').textContent = 'Reading: ' + (normText(text).slice(0, 160) || '(no text seen)'); });
+  startLooking((key, score) => { seen[key] = 'by look'; draw(); flash('ok', medName(key) + ' recognised by look'); },
+    (r, ok) => { $('#lookout').textContent = lookLabel(r, ok); });
+}
+
+/* ---------- teaching a look ---------- */
+async function teachLook(key, name) {
+  const none = key === NONE;
+  $('#camtitle').textContent = none ? 'Teach: nothing' : 'Teach: ' + name;
+  $('#camhint').textContent = none
+    ? 'Show what the camera sees when you are NOT holding medication: the empty frame, your empty hand, your face. Press Capture and move around a little. Nothing is recorded.'
+    : 'Hold the strip inside the dashed frame, the way you will during a session. Press Capture and move it slightly: tilt it, turn it over, nearer and further. Repeat for a part-used strip. Nothing is recorded.';
+  const draw = () => { $('#checklist').innerHTML = '<li class="' + (countExamples(key) ? 'done' : '') + '"><span>' + esc(none ? 'Nothing' : name) + '</span><span class="mark">' + countExamples(key) + ' looks saved</span></li>'; };
+  draw(); $('#camcancel').textContent = 'Capture'; $('#camdone').textContent = 'Done'; $('#camdone').disabled = false;
+  let busy = false;
+  $('#camdone').onclick = () => { $('#camcancel').textContent = 'Cancel'; closeCamera(); renderSetup(); };
+  $('#camcancel').onclick = async () => {
+    if (busy) return; busy = true; $('#camcancel').disabled = true;
+    try {
+      for (let i = 0; i < 8 && stream; i++) {
+        $('#lookout').textContent = 'Capturing ' + (i + 1) + ' of 8: keep moving it slightly';
+        await addExample(key, await embedFrame()); draw();
+        await new Promise(r => setTimeout(r, 450));
+      }
+      $('#lookout').textContent = 'Saved. Capture again for another angle or state, or press Done.';
+    } catch (e) { $('#lookout').textContent = 'The image model could not load.'; }
+    busy = false; $('#camcancel').disabled = false;
+  };
+  try { await openCamera(); } catch (e) { $('#camcancel').textContent = 'Cancel'; return alert(e.message || 'Could not open the camera.'); }
+  $('#lookout').textContent = 'Loading the image model…';
+  net().then(() => { if (!busy) $('#lookout').textContent = 'Ready. Press Capture.'; }, () => { $('#lookout').textContent = 'The image model could not load.'; });
 }
 
 /* ---------- a dose session ---------- */
@@ -495,7 +608,7 @@ async function startSession(dose) {
   const now = new Date(); const occ = nearestOcc(dose, now);
   session = { id: String(Date.now()), doseId: dose.id, occKey: occKey(dose, occ), startedAt: Date.now(), endedAt: null, status: 'abandoned', hasClip: false, wrong: [],
     items: dose.meds.map(m => ({ key: m.key, name: m.name, qty: m.qty, scannedAt: null, manual: !!(cfg.meds[m.key] || {}).manual })) };
-  $('#camtitle').textContent = dose.id + ' dose'; $('#camdone').textContent = 'End session';
+  $('#camtitle').textContent = dose.id + ' dose'; $('#camcancel').textContent = 'Cancel'; $('#camdone').textContent = 'End session';
   $('#camcancel').onclick = () => endSession(false); $('#camdone').onclick = () => endSession(true);
   try { await openCamera(); } catch (e) { session = null; return alert(e.message || 'Could not open the camera.'); }
   session.startedAt = Date.now();
@@ -514,17 +627,21 @@ async function startSession(dose) {
     if (el > 10 * 60000) endSession(false); // stop runaway recordings
   }, 500);
   drawChecklist();
-  startScanning(key => {
+  const onSeen = (key, how, score) => {
     if (!session) return;
     const item = session.items.find(i => i.key === key);
     if (!item) {
+      // a look-alike guess must be clearly stronger before it is reported as the wrong medication
+      if (how === 'look' && score < (cfg.lookMin || 0.8) + 0.05) return;
       const label = medName(key);
       if (!session.wrong.includes(label)) session.wrong.push(label);
       return flash('bad', label + ' is NOT part of this dose');
     }
     if (item.scannedAt) return;
-    item.scannedAt = Date.now(); flash('ok', item.name + ' confirmed'); afterScan();
-  });
+    item.scannedAt = Date.now(); item.how = how; flash('ok', item.name + ' confirmed'); afterScan();
+  };
+  startScanning(key => onSeen(key, 'name'));
+  startLooking((key, score) => onSeen(key, 'look', score));
 }
 async function endSession(complete) {
   if (!session) return;

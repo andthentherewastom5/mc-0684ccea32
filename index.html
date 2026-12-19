@@ -1,0 +1,530 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Med Check">
+<meta name="theme-color" content="#14171c">
+<link rel="manifest" href="manifest.json">
+<title>Med Check</title>
+<style>
+  :root {
+    --bg: #f4f5f7; --card: #ffffff; --text: #171a1f; --muted: #636b78; --line: #dde1e7;
+    --accent: #2456d6; --ok: #1d8a4a; --ok-bg: #e2f5e9; --bad: #c0322b; --bad-bg: #fbe6e4;
+    --warn: #a25b00; --warn-bg: #fdf0d9; --idle-bg: #eceef1;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14171c; --card: #1e2229; --text: #eef0f3; --muted: #9aa3b0; --line: #313742;
+      --accent: #7da2ff; --ok: #5fd08a; --ok-bg: #173524; --bad: #ff8078; --bad-bg: #40201e;
+      --warn: #f2b45a; --warn-bg: #3a2c14; --idle-bg: #272c35;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.45 -apple-system, "Segoe UI", Roboto, sans-serif;
+    padding: env(safe-area-inset-top) 0 calc(env(safe-area-inset-bottom) + 24px); }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    max-width: 860px; margin: 0 auto; padding: 16px; }
+  header h1 { font-size: 20px; margin: 0; }
+  nav { display: flex; gap: 4px; background: var(--idle-bg); border-radius: 10px; padding: 3px; }
+  nav button { border: 0; background: none; color: var(--muted); font: inherit; font-size: 14px;
+    padding: 6px 12px; border-radius: 8px; cursor: pointer; }
+  nav button.on { background: var(--card); color: var(--text); font-weight: 600; }
+  main { max-width: 860px; margin: 0 auto; padding: 0 16px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px; margin-bottom: 14px; }
+  h2 { font-size: 16px; margin: 0 0 10px; }
+  p { margin: 0 0 10px; }
+  .muted { color: var(--muted); font-size: 14px; }
+  button.btn { border: 1px solid var(--line); background: var(--card); color: var(--text); font: inherit;
+    font-weight: 600; padding: 10px 16px; border-radius: 10px; cursor: pointer; }
+  button.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  @media (prefers-color-scheme: dark) { button.btn.primary { color: #10131a; } }
+  button.btn.danger { color: var(--bad); }
+  button.btn:disabled { opacity: .45; cursor: not-allowed; }
+  button.link { border: 0; background: none; color: var(--accent); font: inherit; font-size: 14px; padding: 0; cursor: pointer; text-decoration: underline; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .pill { display: inline-block; font-size: 13px; font-weight: 600; padding: 3px 10px; border-radius: 999px; background: var(--idle-bg); color: var(--muted); }
+  .pill.ok { background: var(--ok-bg); color: var(--ok); }
+  .pill.bad { background: var(--bad-bg); color: var(--bad); }
+  .pill.warn { background: var(--warn-bg); color: var(--warn); }
+  .dose-time { font-size: 28px; font-weight: 700; letter-spacing: -.5px; }
+  ul.meds { list-style: none; margin: 10px 0 14px; padding: 0; }
+  ul.meds li { padding: 3px 0; }
+  ul.meds .qty { display: inline-block; min-width: 2.2em; color: var(--muted); font-variant-numeric: tabular-nums; }
+  textarea, select, input[type=number] { width: 100%; font: inherit; color: var(--text); background: var(--bg);
+    border: 1px solid var(--line); border-radius: 10px; padding: 10px; }
+  textarea { min-height: 190px; font-family: ui-monospace, Consolas, monospace; font-size: 14px; }
+  label { display: block; font-size: 14px; font-weight: 600; margin: 12px 0 4px; }
+  .medrow { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 0; border-top: 1px solid var(--line); flex-wrap: wrap; }
+  .medrow:first-of-type { border-top: 0; }
+  .medrow .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .tablewrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 600; font-size: 13px; }
+  td.num { font-variant-numeric: tabular-nums; }
+
+  /* camera screens */
+  #cam { position: fixed; inset: 0; background: var(--bg); z-index: 10; display: none; overflow-y: auto;
+    padding: calc(env(safe-area-inset-top) + 12px) 12px calc(env(safe-area-inset-bottom) + 12px); }
+  #cam.open { display: block; }
+  .camgrid { max-width: 980px; margin: 0 auto; display: grid; gap: 12px; grid-template-columns: 1fr; }
+  @media (min-width: 760px) { .camgrid { grid-template-columns: 3fr 2fr; align-items: start; } }
+  .videobox { position: relative; background: #000; border-radius: 14px; overflow: hidden; aspect-ratio: 16 / 9; max-height: 62vh; margin: 0 auto; }
+  .videobox video { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .guide { position: absolute; left: 8%; right: 8%; top: 15%; bottom: 15%; border: 2px dashed rgba(255,255,255,.75); border-radius: 12px; pointer-events: none; }
+  input[type=text] { width: 100%; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; }
+  #readout { font-family: ui-monospace, Consolas, monospace; font-size: 12px; max-height: 5.5em; overflow: hidden; word-break: break-word; }
+  .videobox video.mirror { transform: scaleX(-1); }
+  .rec { position: absolute; top: 10px; left: 10px; background: rgba(0,0,0,.6); color: #fff; font-size: 13px; font-weight: 600;
+    padding: 4px 10px; border-radius: 999px; display: flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
+  .rec i { width: 9px; height: 9px; border-radius: 50%; background: #ff4a40; animation: blink 1.2s infinite; }
+  @keyframes blink { 50% { opacity: .25; } }
+  .flash { position: absolute; left: 10px; right: 10px; bottom: 10px; padding: 10px 12px; border-radius: 10px; font-weight: 600; font-size: 15px; display: none; }
+  .flash.show { display: block; }
+  .flash.ok { background: #1d8a4a; color: #fff; }
+  .flash.bad { background: #c0322b; color: #fff; }
+  .flash.info { background: rgba(0,0,0,.7); color: #fff; }
+  ul.check { list-style: none; margin: 0 0 12px; padding: 0; }
+  ul.check li { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 14px; margin-bottom: 8px;
+    border-radius: 12px; background: var(--idle-bg); color: var(--muted); font-weight: 600; border: 2px solid transparent; }
+  ul.check li.done { background: var(--ok-bg); color: var(--ok); border-color: var(--ok); }
+  ul.check li .mark { font-size: 13px; font-weight: 600; }
+  .camactions { display: flex; gap: 10px; }
+  .camactions .btn { flex: 1; }
+  dialog { border: 1px solid var(--line); border-radius: 14px; background: var(--card); color: var(--text); padding: 16px; width: min(92vw, 640px); }
+  dialog::backdrop { background: rgba(0,0,0,.6); }
+  dialog video { width: 100%; border-radius: 10px; background: #000; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Med Check</h1>
+  <nav>
+    <button data-view="today" class="on">Today</button>
+    <button data-view="log">Log</button>
+    <button data-view="setup">Setup</button>
+  </nav>
+</header>
+<main id="main"></main>
+
+<div id="cam">
+  <div class="camgrid">
+    <div class="videobox">
+      <video id="video" playsinline autoplay muted></video>
+      <div class="guide"></div>
+      <div class="rec" id="rec" hidden><i></i><span id="rectime">0:00</span></div>
+      <div class="flash" id="flash"></div>
+    </div>
+    <div>
+      <h2 id="camtitle"></h2>
+      <p class="muted" id="camhint"></p>
+      <ul class="check" id="checklist"></ul>
+      <p class="muted" id="readout"></p>
+      <div class="camactions">
+        <button class="btn" id="camcancel">Cancel</button>
+        <button class="btn primary" id="camdone" disabled>End session</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<dialog id="clipdlg">
+  <div class="row" style="margin-bottom:10px"><strong id="cliptitle"></strong><button class="btn" id="clipclose">Close</button></div>
+  <video id="clipvideo" controls playsinline></video>
+  <p style="margin-top:10px"><a id="clipsave" class="muted">Save a copy</a></p>
+</dialog>
+
+<script src="vendor/tess/tesseract.min.js"></script>
+<script>
+'use strict';
+/* ---------- helpers ---------- */
+const $ = s => document.querySelector(s);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const pad = n => String(n).padStart(2, '0');
+const hm = d => pad(d.getHours()) + ':' + pad(d.getMinutes());
+const ymd = d => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+const niceDate = d => d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+const dur = ms => { const s = Math.round(ms / 1000); return Math.floor(s / 60) + ':' + pad(s % 60); };
+const HOUR = 3600e3;
+
+/* ---------- config (kept on this device) ---------- */
+const CFG_KEY = 'medcheck.config';
+const EXAMPLE = '8am\n1 x Example tablet\n2 x Another tablet\n\n9pm\n1 x Example tablet';
+function loadCfg() {
+  try { const c = JSON.parse(localStorage.getItem(CFG_KEY)); if (c && c.doses) return c; } catch (e) {}
+  return { scheduleText: '', doses: [], meds: {}, camera: 'user', keepDays: 14, createdAt: Date.now() };
+}
+function saveCfg() { localStorage.setItem(CFG_KEY, JSON.stringify(cfg)); }
+let cfg = loadCfg();
+
+/* Accepts lines like "2pm -", "14:00", then "2 x Name" (or just a name) under each time. */
+function parseSchedule(text) {
+  const doses = []; let cur = null; const errors = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim(); if (!line) continue;
+    const t = line.match(/^(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)?\s*[-:–]?$/i);
+    if (t && (t[3] || t[2])) {
+      let h = +t[1]; const m = +(t[2] || 0); const ap = (t[3] || '').toLowerCase();
+      if (ap === 'pm' && h < 12) h += 12; if (ap === 'am' && h === 12) h = 0;
+      if (h > 23 || m > 59) { errors.push('Not a valid time: ' + line); cur = null; continue; }
+      cur = { id: pad(h) + ':' + pad(m), h, m, meds: [] }; doses.push(cur); continue;
+    }
+    if (!cur) { errors.push('Put a time (like 2pm or 14:00) above: ' + line); continue; }
+    const q = line.match(/^(\d+)\s*[x×]\s*(.+)$/i);
+    const name = (q ? q[2] : line).replace(/^[-•*]\s*/, '').trim();
+    cur.meds.push({ key: name.toLowerCase(), name, qty: q ? +q[1] : 1 });
+  }
+  doses.sort((a, b) => a.id.localeCompare(b.id));
+  return { doses: doses.filter(d => d.meds.length), errors };
+}
+
+/* ---------- reading the packaging (text recognition, on this device) ---------- */
+let ocrReady = null;
+function ocr() {
+  if (!ocrReady) ocrReady = (async () => {
+    const base = new URL('vendor/tess/', location.href).href;
+    const w = await Tesseract.createWorker('eng', 1, { workerPath: base + 'worker.min.js', corePath: base, langPath: base, gzip: true });
+    await w.setParameters({ tessedit_pageseg_mode: '11' }); // sparse text: words scattered over a box
+    return w;
+  })();
+  ocrReady.catch(() => { ocrReady = null; });
+  return ocrReady;
+}
+const normText = s => String(s).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+function lev(a, b) {
+  const row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = row[0]; row[0] = i;
+    for (let j = 1; j <= b.length; j++) { const t = row[j]; row[j] = Math.min(row[j] + 1, row[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1)); prev = t; }
+  }
+  return row[b.length];
+}
+/* A word counts as seen if it appears exactly, or with one or two misread letters when it is long. */
+function wordSeen(word, tokens, squashed) {
+  if (word.length >= 5 && squashed.includes(word)) return true;
+  const tol = word.length >= 9 ? 2 : word.length >= 6 ? 1 : 0;
+  return tokens.some(t => Math.abs(t.length - word.length) <= tol && lev(t, word) <= tol);
+}
+function wordsFor(key) {
+  const md = cfg.meds[key] || {}; const nm = medName(key);
+  return (md.words || nm || key).split(',').map(normText).filter(Boolean);
+}
+function medName(key) { for (const d of cfg.doses) for (const m of d.meds) if (m.key === key) return m.name; return key; }
+/* Each medication has one or more phrases (comma separated); every word of a phrase must be visible. */
+function matchMeds(text) {
+  const n = normText(text); const tokens = n.split(' '); const squashed = n.replace(/ /g, '');
+  const keys = new Set(); cfg.doses.forEach(d => d.meds.forEach(m => keys.add(m.key)));
+  return [...keys].filter(k => !(cfg.meds[k] || {}).manual && wordsFor(k).some(ph => ph.split(' ').every(w => wordSeen(w, tokens, squashed))));
+}
+
+/* ---------- storage: log + clips in IndexedDB ---------- */
+let dbp = null;
+function db() {
+  if (!dbp) dbp = new Promise((res, rej) => {
+    const r = indexedDB.open('medcheck', 1);
+    r.onupgradeneeded = () => { r.result.createObjectStore('sessions', { keyPath: 'id' }); r.result.createObjectStore('clips', { keyPath: 'id' }); };
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  });
+  return dbp;
+}
+async function tx(store, mode, fn) {
+  const d = await db();
+  return new Promise((res, rej) => {
+    const t = d.transaction(store, mode); const rq = fn(t.objectStore(store));
+    t.oncomplete = () => res(rq && rq.result); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error);
+  });
+}
+const allSessions = () => tx('sessions', 'readonly', s => s.getAll());
+const putSession = s => tx('sessions', 'readwrite', st => st.put(s));
+const putClip = c => tx('clips', 'readwrite', st => st.put(c));
+const getClip = id => tx('clips', 'readonly', st => st.get(id));
+const delClip = id => tx('clips', 'readwrite', st => st.delete(id));
+async function purgeOldClips() {
+  const cutoff = Date.now() - (cfg.keepDays || 14) * 24 * HOUR;
+  for (const s of await allSessions()) {
+    if (s.hasClip && s.startedAt < cutoff) { await delClip(s.id); s.hasClip = false; s.clipExpired = true; await putSession(s); }
+  }
+}
+
+/* ---------- schedule logic ---------- */
+function occAt(dose, day) { const d = new Date(day); d.setHours(dose.h, dose.m, 0, 0); return d; }
+function nearestOcc(dose, now) {
+  let best = null;
+  for (const off of [-1, 0, 1]) {
+    const day = new Date(now); day.setDate(day.getDate() + off);
+    const o = occAt(dose, day);
+    if (!best || Math.abs(o - now) < Math.abs(best - now)) best = o;
+  }
+  return best;
+}
+const occKey = (dose, occ) => dose.id + '@' + ymd(occ);
+
+/* ---------- views ---------- */
+let view = 'today';
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => { view = b.dataset.view; render(); });
+async function render() {
+  document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.dataset.view === view));
+  if (view === 'today') return renderToday();
+  if (view === 'log') return renderLog();
+  return renderSetup();
+}
+
+async function renderToday() {
+  const main = $('#main');
+  if (!cfg.doses.length) {
+    main.innerHTML = '<div class="card"><h2>Nothing set up yet</h2><p class="muted">Add your medication times in Setup.</p><button class="btn primary" id="gosetup">Open Setup</button></div>';
+    $('#gosetup').onclick = () => { view = 'setup'; render(); };
+    return;
+  }
+  const sessions = (await allSessions()).filter(s => s.status === 'complete');
+  const now = new Date();
+  let html = '';
+  cfg.doses.forEach((dose, i) => {
+    const occ = nearestOcc(dose, now); const key = occKey(dose, occ);
+    const done = sessions.find(s => s.occKey === key);
+    const mins = Math.round((now - occ) / 60000);
+    let pill;
+    if (done) pill = '<span class="pill ok">Taken ' + hm(new Date(done.endedAt)) + '</span>';
+    else if (mins >= 0) pill = '<span class="pill bad">Overdue by ' + (mins >= 60 ? Math.floor(mins / 60) + 'h ' + (mins % 60) + 'm' : mins + ' min') + '</span>';
+    else if (mins > -60) pill = '<span class="pill warn">Due in ' + (-mins) + ' min</span>';
+    else pill = '<span class="pill">Next ' + niceDate(occ) + '</span>';
+    html += '<div class="card"><div class="row"><span class="dose-time">' + dose.id + '</span>' + pill + '</div>' +
+      '<ul class="meds">' + dose.meds.map(m => '<li><span class="qty">' + m.qty + ' ×</span> ' + esc(m.name) + '</li>').join('') + '</ul>' +
+      '<div class="row"><button class="btn primary" data-start="' + i + '"' + (done ? ' disabled' : '') + '>' + (done ? 'Already taken' : 'Start session') + '</button>' +
+      (done ? '<button class="link" data-again="' + i + '">Record again anyway</button>' : '') + '</div></div>';
+  });
+  main.innerHTML = html;
+  main.querySelectorAll('[data-start]').forEach(b => b.onclick = () => startSession(cfg.doses[+b.dataset.start]));
+  main.querySelectorAll('[data-again]').forEach(b => b.onclick = () => {
+    if (confirm('This dose is already logged as taken. Taking it twice could be harmful. Start another session anyway?')) startSession(cfg.doses[+b.dataset.again]);
+  });
+}
+
+async function buildLogRows() {
+  const sessions = await allSessions();
+  const rows = sessions.map(s => ({ t: s.startedAt, s }));
+  const doneKeys = new Set(sessions.filter(s => s.status === 'complete').map(s => s.occKey));
+  const now = Date.now(); const start = Math.max(cfg.createdAt || now, now - 60 * 24 * HOUR);
+  for (const dose of cfg.doses) {
+    for (let day = new Date(start); day <= now; day.setDate(day.getDate() + 1)) {
+      const o = occAt(dose, day);
+      if (o.getTime() < start || now - o < 12 * HOUR) continue;
+      const key = occKey(dose, o);
+      if (!doneKeys.has(key)) rows.push({ t: o.getTime(), missed: { dose: dose.id, occ: o } });
+    }
+  }
+  return rows.sort((a, b) => b.t - a.t);
+}
+async function renderLog() {
+  const rows = await buildLogRows();
+  const done = rows.filter(r => r.s && r.s.status === 'complete').length;
+  const missed = rows.filter(r => r.missed).length;
+  let html = '<div class="card"><div class="row"><h2 style="margin:0">Dose log</h2><button class="btn" id="csv"' + (rows.length ? '' : ' disabled') + '>Export CSV</button></div>' +
+    '<p class="muted" style="margin-top:8px">' + done + ' taken · ' + missed + ' missed · recordings are kept for ' + (cfg.keepDays || 14) + ' days on this device.</p>';
+  if (!rows.length) html += '<p class="muted">No sessions yet.</p>';
+  else {
+    html += '<div class="tablewrap"><table><thead><tr><th>Date</th><th>Dose</th><th>Started</th><th>Finished</th><th>Length</th><th>Status</th><th>Recording</th></tr></thead><tbody>';
+    for (const r of rows) {
+      if (r.missed) { html += '<tr><td>' + niceDate(r.missed.occ) + '</td><td class="num">' + r.missed.dose + '</td><td>–</td><td>–</td><td>–</td><td><span class="pill bad">Missed</span></td><td>–</td></tr>'; continue; }
+      const s = r.s; const st = new Date(s.startedAt);
+      const status = s.status === 'complete' ? '<span class="pill ok">Taken</span>' : '<span class="pill warn">Abandoned</span>';
+      const clip = s.hasClip ? '<button class="link" data-clip="' + s.id + '">Watch</button>' : (s.clipExpired ? 'Expired' : '–');
+      html += '<tr><td>' + niceDate(st) + '</td><td class="num">' + esc(s.doseId) + '</td><td class="num">' + hm(st) + '</td><td class="num">' + (s.endedAt ? hm(new Date(s.endedAt)) : '–') +
+        '</td><td class="num">' + (s.endedAt ? dur(s.endedAt - s.startedAt) : '–') + '</td><td>' + status + (s.wrong && s.wrong.length ? ' <span class="pill bad" title="' + esc(s.wrong.join(', ')) + '">Wrong box shown</span>' : '') + '</td><td>' + clip + '</td></tr>';
+    }
+    html += '</tbody></table></div>';
+  }
+  $('#main').innerHTML = html + '</div>';
+  const csv = $('#csv'); if (csv) csv.onclick = () => exportCsv(rows);
+  document.querySelectorAll('[data-clip]').forEach(b => b.onclick = () => showClip(b.dataset.clip));
+}
+function exportCsv(rows) {
+  const q = v => '"' + String(v).replace(/"/g, '""') + '"';
+  const lines = ['Date,Dose,Started,Finished,Status,Medication scanned,Wrong box shown'];
+  for (const r of rows) {
+    if (r.missed) lines.push([ymd(r.missed.occ), r.missed.dose, '', '', 'Missed', '', ''].map(q).join(','));
+    else { const s = r.s; lines.push([ymd(new Date(s.startedAt)), s.doseId, new Date(s.startedAt).toISOString(), s.endedAt ? new Date(s.endedAt).toISOString() : '', s.status === 'complete' ? 'Taken' : 'Abandoned',
+      s.items.filter(i => i.scannedAt).map(i => i.qty + ' x ' + i.name).join('; '), (s.wrong || []).join('; ')].map(q).join(',')); }
+  }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/csv' }));
+  a.download = 'medication-log-' + ymd(new Date()) + '.csv'; a.click();
+}
+let clipUrl = null;
+async function showClip(id) {
+  const c = await getClip(id); if (!c) return alert('That recording is no longer stored.');
+  if (clipUrl) URL.revokeObjectURL(clipUrl);
+  clipUrl = URL.createObjectURL(new Blob([c.data], { type: c.mime || 'video/mp4' }));
+  const st = new Date(+id);
+  $('#cliptitle').textContent = niceDate(st) + ' ' + hm(st);
+  $('#clipvideo').src = clipUrl;
+  const a = $('#clipsave'); a.href = clipUrl; a.download = 'dose-' + ymd(st) + '-' + hm(st).replace(':', '') + ((c.mime || '').includes('webm') ? '.webm' : '.mp4');
+  $('#clipdlg').showModal();
+}
+$('#clipclose').onclick = () => { $('#clipvideo').pause(); $('#clipdlg').close(); };
+
+function renderSetup() {
+  const names = {}; cfg.doses.forEach(d => d.meds.forEach(m => { names[m.key] = m.name; }));
+  let html = '<div class="card"><h2>1. Medication times</h2><p class="muted">One time per block, then one medication per line with its quantity.</p>' +
+    '<textarea id="sched" placeholder="' + esc(EXAMPLE) + '">' + esc(cfg.scheduleText) + '</textarea>' +
+    '<p id="schederr" class="muted" style="color:var(--bad)"></p><button class="btn primary" id="savesched">Save times</button></div>';
+  html += '<div class="card"><h2>2. What to look for on the packaging</h2><p class="muted">The app reads the printed name on each box. If your box shows a different name, add it after a comma, for example "generic name, brand name". Barcodes are not used.</p>';
+  const keys = Object.keys(names);
+  if (!keys.length) html += '<p class="muted">Save your medication times first.</p>';
+  for (const k of keys) {
+    const md = cfg.meds[k] || {};
+    html += '<div class="medrow"><div style="flex:1;min-width:200px"><strong>' + esc(names[k]) + '</strong>' +
+      '<input type="text" data-words="' + esc(k) + '" value="' + esc(md.words || names[k]) + '" style="margin-top:6px"' + (md.manual ? ' disabled' : '') + '></div>' +
+      '<div class="actions"><label style="margin:0;font-weight:400"><input type="checkbox" data-manual="' + esc(k) + '"' + (md.manual ? ' checked' : '') + '> confirm by tapping instead</label></div></div>';
+  }
+  if (keys.length) html += '<div style="margin-top:12px"><button class="btn" id="testread">Test with the camera</button></div>';
+  html += '</div><div class="card"><h2>3. Camera and recordings</h2><label for="camsel">Camera to use</label><select id="camsel"><option value="user">Front (faces you)</option><option value="environment">Back</option></select>' +
+    '<label for="keep">Keep recordings for (days)</label><input type="number" id="keep" min="1" max="90" value="' + (cfg.keepDays || 14) + '">' +
+    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings.</p></div>';
+  $('#main').innerHTML = html;
+  $('#camsel').value = cfg.camera || 'user';
+  $('#camsel').onchange = e => { cfg.camera = e.target.value; saveCfg(); };
+  $('#keep').onchange = e => { cfg.keepDays = Math.min(90, Math.max(1, +e.target.value || 14)); saveCfg(); };
+  $('#savesched').onclick = () => {
+    const text = $('#sched').value; const p = parseSchedule(text);
+    if (p.errors.length || !p.doses.length) { $('#schederr').textContent = p.errors[0] || 'Add at least one time with a medication under it.'; return; }
+    cfg.scheduleText = text; cfg.doses = p.doses;
+    p.doses.forEach(d => d.meds.forEach(m => { if (!cfg.meds[m.key]) cfg.meds[m.key] = { words: m.name, manual: false }; }));
+    saveCfg(); renderSetup();
+  };
+  document.querySelectorAll('[data-words]').forEach(b => b.onchange = () => { (cfg.meds[b.dataset.words] = cfg.meds[b.dataset.words] || {}).words = b.value.trim(); saveCfg(); });
+  const tr = $('#testread'); if (tr) tr.onclick = testRecognition;
+  document.querySelectorAll('[data-manual]').forEach(b => b.onchange = () => { (cfg.meds[b.dataset.manual] = cfg.meds[b.dataset.manual] || {}).manual = b.checked; saveCfg(); renderSetup(); });
+}
+
+/* ---------- camera ---------- */
+const video = $('#video'); const scanCanvas = document.createElement('canvas');
+let stream = null, scanning = 0, flashTimer = null;
+video.addEventListener('loadedmetadata', () => { if (video.videoWidth) video.parentElement.style.aspectRatio = video.videoWidth + ' / ' + video.videoHeight; });
+async function openCamera() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('This browser cannot open the camera. The page must be loaded over https.');
+  stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: cfg.camera || 'user', width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+  video.srcObject = stream; video.classList.toggle('mirror', (cfg.camera || 'user') === 'user');
+  await video.play().catch(() => {});
+  $('#cam').classList.add('open');
+}
+function closeCamera() {
+  scanning++;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; video.srcObject = null;
+  $('#cam').classList.remove('open'); $('#rec').hidden = true; $('#readout').textContent = ''; flash('', '');
+}
+/* Reads the area inside the dashed guide over and over; calls onMatch(key) for each medication name seen. */
+async function startScanning(onMatch, onText) {
+  const run = ++scanning; const seenAt = {};
+  $('#readout').textContent = 'Loading the text reader…';
+  let w; try { w = await ocr(); } catch (e) { if (run === scanning) $('#readout').textContent = 'The text reader could not load.'; return; }
+  if (run === scanning) $('#readout').textContent = '';
+  while (run === scanning) {
+    if (video.readyState >= 2 && video.videoWidth) {
+      const vw = video.videoWidth, vh = video.videoHeight; const sx = vw * 0.06, sy = vh * 0.12, sw = vw * 0.88, sh = vh * 0.76;
+      const scale = Math.min(1.5, 1280 / sw);
+      scanCanvas.width = Math.round(sw * scale); scanCanvas.height = Math.round(sh * scale);
+      scanCanvas.getContext('2d', { willReadFrequently: true }).drawImage(video, sx, sy, sw, sh, 0, 0, scanCanvas.width, scanCanvas.height);
+      let text = '';
+      try { text = (await w.recognize(scanCanvas)).data.text || ''; } catch (e) {}
+      if (run !== scanning) break;
+      if (onText) onText(text);
+      const now = Date.now();
+      for (const key of matchMeds(text)) { if (now - (seenAt[key] || 0) < 2500) { seenAt[key] = now; continue; } seenAt[key] = now; onMatch(key); }
+    }
+    await new Promise(r => setTimeout(r, 120));
+  }
+}
+function flash(kind, text) {
+  const f = $('#flash'); clearTimeout(flashTimer);
+  f.className = 'flash' + (text ? ' show ' + kind : ''); f.textContent = text;
+  if (text) flashTimer = setTimeout(() => { f.className = 'flash'; }, 3000);
+}
+
+/* ---------- trying out recognition ---------- */
+async function testRecognition() {
+  $('#camtitle').textContent = 'Test recognition';
+  $('#camhint').textContent = 'Hold a box inside the dashed frame with the name facing the camera. Nothing is recorded.';
+  const seen = {}; const draw = () => { $('#checklist').innerHTML = Object.keys(seen).map(k => '<li class="done"><span>' + esc(medName(k)) + '</span><span class="mark">✓ recognised</span></li>').join(''); };
+  draw(); $('#camdone').textContent = 'Done'; $('#camdone').disabled = false;
+  const finish = () => { closeCamera(); renderSetup(); };
+  $('#camcancel').onclick = finish; $('#camdone').onclick = finish;
+  try { await openCamera(); } catch (e) { return alert(e.message || 'Could not open the camera.'); }
+  startScanning(key => { seen[key] = 1; draw(); flash('ok', medName(key) + ' recognised'); },
+    text => { $('#readout').textContent = 'Reading: ' + (normText(text).slice(0, 160) || '(no text seen)'); });
+}
+
+/* ---------- a dose session ---------- */
+let session = null, recorder = null, chunks = [], recTimer = null;
+function drawChecklist() {
+  $('#checklist').innerHTML = session.items.map((it, i) => '<li class="' + (it.scannedAt ? 'done' : '') + '"><span>' + it.qty + ' × ' + esc(it.name) + '</span>' +
+    (it.scannedAt ? '<span class="mark">✓ ' + hm(new Date(it.scannedAt)) + '</span>' : it.manual ? '<button class="btn" data-tick="' + i + '">Confirm</button>' : '<span class="mark">Show the box</span>') + '</li>').join('');
+  document.querySelectorAll('[data-tick]').forEach(b => b.onclick = () => { session.items[+b.dataset.tick].scannedAt = Date.now(); afterScan(); });
+  const all = session.items.every(i => i.scannedAt);
+  $('#camdone').disabled = !all;
+  $('#camhint').textContent = all ? 'All confirmed. Take them now on camera, then end the session.' : 'Hold each box inside the dashed frame, name facing the camera. Recording has started.';
+}
+function afterScan() { drawChecklist(); }
+async function startSession(dose) {
+  const now = new Date(); const occ = nearestOcc(dose, now);
+  session = { id: String(Date.now()), doseId: dose.id, occKey: occKey(dose, occ), startedAt: Date.now(), endedAt: null, status: 'abandoned', hasClip: false, wrong: [],
+    items: dose.meds.map(m => ({ key: m.key, name: m.name, qty: m.qty, scannedAt: null, manual: !!(cfg.meds[m.key] || {}).manual })) };
+  $('#camtitle').textContent = dose.id + ' dose'; $('#camdone').textContent = 'End session';
+  $('#camcancel').onclick = () => endSession(false); $('#camdone').onclick = () => endSession(true);
+  try { await openCamera(); } catch (e) { session = null; return alert(e.message || 'Could not open the camera.'); }
+  session.startedAt = Date.now();
+  chunks = []; recorder = null;
+  if (window.MediaRecorder) {
+    const mime = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].find(t => MediaRecorder.isTypeSupported(t));
+    try {
+      recorder = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 800000 } : { videoBitsPerSecond: 800000 });
+      recorder.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+      recorder.start(1000);
+    } catch (e) { recorder = null; }
+  }
+  $('#rec').hidden = !recorder;
+  recTimer = setInterval(() => {
+    const el = Date.now() - session.startedAt; $('#rectime').textContent = dur(el);
+    if (el > 10 * 60000) endSession(false); // stop runaway recordings
+  }, 500);
+  drawChecklist();
+  startScanning(key => {
+    if (!session) return;
+    const item = session.items.find(i => i.key === key);
+    if (!item) {
+      const label = medName(key);
+      if (!session.wrong.includes(label)) session.wrong.push(label);
+      return flash('bad', label + ' is NOT part of this dose');
+    }
+    if (item.scannedAt) return;
+    item.scannedAt = Date.now(); flash('ok', item.name + ' confirmed'); afterScan();
+  });
+}
+async function endSession(complete) {
+  if (!session) return;
+  const s = session; session = null; clearInterval(recTimer);
+  s.endedAt = Date.now(); s.status = complete ? 'complete' : 'abandoned';
+  let blob = null;
+  if (recorder && recorder.state !== 'inactive') {
+    blob = await new Promise(res => { recorder.onstop = () => res(new Blob(chunks, { type: recorder.mimeType || 'video/mp4' })); recorder.stop(); });
+  }
+  closeCamera();
+  if (complete && blob && blob.size) {
+    try { await putClip({ id: s.id, mime: blob.type, data: await blob.arrayBuffer() }); s.hasClip = true; } catch (e) { s.hasClip = false; }
+  }
+  await putSession(s);
+  view = complete ? 'log' : 'today'; render();
+}
+
+/* ---------- start ---------- */
+if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+purgeOldClips().catch(() => {}).then(render);
+setInterval(() => { if (view === 'today' && !session && !$('#cam').classList.contains('open')) renderToday(); }, 60000);
+</script>
+</body>
+</html>

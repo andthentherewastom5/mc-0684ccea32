@@ -369,6 +369,8 @@ async function ghCall(method, path, body) {
 }
 async function syncStatus() {
   if (!cfg.sync || !cfg.sync.token || !cfg.sync.owner || !cfg.sync.repo) return false;
+  // a copy of the app with no schedule (a different browser, say) must not wipe the status your real one saved
+  if (!cfg.doses.length) { const r = await ghCall('GET', '/actions/variables/' + STATUS_VAR); if (r.status === 401) throw new Error('GitHub did not accept the token.'); cfg.sync.error = ''; saveCfg(); return 'empty'; }
   const value = JSON.stringify(await buildStatus());
   let r = await ghCall('PATCH', '/actions/variables/' + STATUS_VAR, { name: STATUS_VAR, value });
   if (r.status === 404) r = await ghCall('POST', '/actions/variables', { name: STATUS_VAR, value });
@@ -562,7 +564,7 @@ async function renderSetup() {
     '<label for="keep">Keep recordings for (days)</label><input type="number" id="keep" min="1" max="90" value="' + (cfg.keepDays || 14) + '">' +
     '<label for="lookmin">How sure it must be about a look: <span id="lookminval"></span></label><input type="range" id="lookmin" min="0.6" max="0.95" step="0.01" style="width:100%">' +
     '<p class="muted">Raise this if strips are confused with each other; lower it if a taught strip is not recognised.</p>' +
-    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 7.</p></div>';
+    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 8.</p></div>';
   const y = Object.assign(syncDefaults(), cfg.sync || {});
   html += '<div class="card"><h2>4. Sync with your other devices</h2><p class="muted">Lets your PC and reminders know when a dose has been logged. Only dose times and logged or not are sent, to a private value on your GitHub repository. The access token is stored on this device only.</p>' +
     '<label for="syowner">GitHub account</label><input type="text" id="syowner" autocapitalize="off" autocomplete="off" value="' + esc(y.owner) + '">' +
@@ -576,7 +578,7 @@ async function renderSetup() {
     cfg.sync = { owner: $('#syowner').value.trim(), repo: $('#syrepo').value.trim(), token: tok || (cfg.sync || {}).token || '' }; saveCfg();
     if (!cfg.sync.token) { $('#symsg').textContent = 'Paste an access token first.'; return; }
     $('#symsg').textContent = 'Testing…';
-    try { await syncStatus(); $('#symsg').textContent = 'Connected. ' + syncLine(); } catch (e) { cfg.sync.error = e.message || 'No connection.'; saveCfg(); $('#symsg').textContent = 'Not working: ' + cfg.sync.error; }
+    try { const res = await syncStatus(); $('#symsg').textContent = res === 'empty' ? 'Connected, but this copy of the app has no medication times, so it has nothing to send. Each browser or device keeps its own separate copy.' : 'Connected. ' + syncLine(); } catch (e) { cfg.sync.error = e.message || 'No connection.'; saveCfg(); $('#symsg').textContent = 'Not working: ' + cfg.sync.error; }
   };
   const off = $('#syoff'); if (off) off.onclick = () => { delete cfg.sync; saveCfg(); renderSetup(); };
   $('#camsel').value = cfg.camera || 'user';

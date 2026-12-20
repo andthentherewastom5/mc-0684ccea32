@@ -28,7 +28,6 @@ POLL_DUE_S = 6            # how often to check while the overlay is up
 SITE_URL = "https://andthentherewastom5.github.io/mc-0684ccea32/"   # opened by "Log medication now"
 LOG_GRACE_MIN = 10        # the screen stays out of the way this long after "Log medication now"
 SNOOZE_CHOICES = (5, 15, 30, 60)   # minutes offered under "Pick a snooze time"
-MIN_REASON = 10           # characters required to snooze
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _token = None
@@ -169,9 +168,13 @@ class Overlay:
             label = "1 hour" if mins == 60 else f"{mins} minutes"
             b = tk.Button(row, text=label, font=("Segoe UI", 12), fg="#eef0f3", bg="#2a2f38", activebackground="#3a414d",
                           activeforeground="#ffffff", relief="flat", bd=0, cursor="hand2", padx=16, pady=7,
-                          command=lambda m=mins: self._ask_reason(m))
+                          command=lambda m=mins: self._snooze(m))
             b.pack(side="left", padx=6)
             self.snooze_btns[mins] = b
+        self.pick_btn = tk.Button(row, text="Pick a time", font=("Segoe UI", 12), fg="#eef0f3", bg="#2a2f38",
+                                  activebackground="#3a414d", activeforeground="#ffffff", relief="flat", bd=0, cursor="hand2",
+                                  padx=16, pady=7, command=self._pick_time)
+        self.pick_btn.pack(side="left", padx=6)
         self.snooze_box = tk.Frame(box, bg="#14171c")
         self.snooze_box.pack(pady=(14, 0))
         if self.demo:
@@ -196,37 +199,56 @@ class Overlay:
         except Exception:
             pass
 
-    def _ask_reason(self, mins):
+    def _pick_time(self):
+        """Show an hour and minute chooser for snoozing until a clock time."""
         tk = self.tk
-        for m, b in self.snooze_btns.items():
-            b.configure(bg="#4a6fa5" if m == mins else "#2a2f38")
+        self.pick_btn.configure(bg="#4a6fa5")
         for child in self.snooze_box.winfo_children():
             child.destroy()
-        label = "1 hour" if mins == 60 else f"{mins} minutes"
-        tk.Label(self.snooze_box, text=f"Why not now? (at least {MIN_REASON} characters; this is recorded)", font=("Segoe UI", 11),
-                 fg="#9aa3b0", bg="#14171c").pack()
-        entry = tk.Entry(self.snooze_box, font=("Segoe UI", 13), width=44)
-        entry.pack(pady=8)
-        btn = tk.Button(self.snooze_box, text=f"Snooze for {label}", font=("Segoe UI", 11), state="disabled",
-                        command=lambda: self._snooze(entry.get().strip(), mins))
-        btn.pack()
-        self.snooze_confirm = btn
-        self.snooze_entry = entry
-        entry.bind("<KeyRelease>", lambda e: btn.configure(state="normal" if len(entry.get().strip()) >= MIN_REASON else "disabled"))
-        entry.bind("<Return>", lambda e: self._snooze(entry.get().strip(), mins))
-        entry.focus_set()
+        start = dt.datetime.now() + dt.timedelta(hours=1)
+        start = start.replace(minute=start.minute // 5 * 5)
+        tk.Label(self.snooze_box, text="Remind me again at", font=("Segoe UI", 12), fg="#9aa3b0", bg="#14171c").pack(side="left", padx=(0, 10))
+        self.pick_h = tk.Spinbox(self.snooze_box, from_=0, to=23, wrap=True, width=3, format="%02.0f", font=("Segoe UI", 16), justify="center")
+        self.pick_h.pack(side="left")
+        tk.Label(self.snooze_box, text=":", font=("Segoe UI", 16, "bold"), fg="#eef0f3", bg="#14171c").pack(side="left", padx=4)
+        self.pick_m = tk.Spinbox(self.snooze_box, from_=0, to=59, increment=5, wrap=True, width=3, format="%02.0f", font=("Segoe UI", 16), justify="center")
+        self.pick_m.pack(side="left")
+        for box, val in ((self.pick_h, start.hour), (self.pick_m, start.minute)):
+            box.delete(0, "end")
+            box.insert(0, f"{val:02d}")
+            box.bind("<Return>", lambda e: self._snooze_until())
+        tk.Button(self.snooze_box, text="Snooze until then", font=("Segoe UI", 12), fg="#eef0f3", bg="#2a2f38",
+                  activebackground="#3a414d", activeforeground="#ffffff", relief="flat", bd=0, cursor="hand2", padx=14, pady=6,
+                  command=self._snooze_until).pack(side="left", padx=(14, 0))
+        self.pick_h.focus_set()
 
-    def _snooze(self, reason, mins):
-        if not self.current or len(reason) < MIN_REASON:
+    def _snooze_until(self):
+        try:
+            hh, mm = int(self.pick_h.get()), int(self.pick_m.get())
+            if not (0 <= hh <= 23 and 0 <= mm <= 59):
+                raise ValueError
+        except ValueError:
+            self.note.configure(text="Enter a time like 15:30.")
             return
         now = dt.datetime.now()
+        until = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if until <= now:
+            until += dt.timedelta(days=1)      # a time already gone today means tomorrow
+        self._snooze_to(until, "until " + until.strftime("%H:%M"))
+
+    def _snooze(self, mins):
+        self._snooze_to(dt.datetime.now() + dt.timedelta(minutes=mins), f"{mins} min")
+
+    def _snooze_to(self, until, label):
+        if not self.current:
+            return
         key = self.current[0]
-        self.snoozed[key] = now + dt.timedelta(minutes=mins)
+        self.snoozed[key] = until
         self.hide()
         if self.demo:
             self.root.destroy()
             return
-        record_override(key, f"{mins} min: {reason}", now)
+        record_override(key, label, dt.datetime.now())
 
     def hide(self):
         if self.win is not None:

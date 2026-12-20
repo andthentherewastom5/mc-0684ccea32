@@ -25,7 +25,9 @@ MISSED_AFTER_H = 12       # a dose stops nagging this long after it was due
 EARLY_MIN = 0             # start nagging this many minutes before the dose time
 POLL_IDLE_S = 30          # how often to check GitHub when nothing is due
 POLL_DUE_S = 6            # how often to check while the overlay is up
-SNOOZE_MIN = 15
+SITE_URL = "https://andthentherewastom5.github.io/mc-0684ccea32/"   # opened by "Log medication now"
+LOG_GRACE_MIN = 10        # the screen stays out of the way this long after "Log medication now"
+SNOOZE_CHOICES = (5, 15, 30, 60)   # minutes offered under "Pick a snooze time"
 MIN_REASON = 10           # characters required to snooze
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -147,46 +149,84 @@ class Overlay:
         box = tk.Frame(win, bg="#14171c")
         box.place(relx=0.5, rely=0.5, anchor="center")
         tk.Label(box, text=f"Time for your {item[1]} medication", font=("Segoe UI", 34, "bold"), fg="#eef0f3", bg="#14171c").pack(pady=(0, 14))
-        tk.Label(box, text="Open Med Check on your phone and complete the session.\nThis screen clears by itself once the dose is logged.",
-                 font=("Segoe UI", 16), fg="#9aa3b0", bg="#14171c", justify="center").pack(pady=(0, 26))
+        tk.Button(box, text="Log medication now", font=("Segoe UI", 20, "bold"), fg="#ffffff", bg="#1f9d55",
+                  activebackground="#27b866", activeforeground="#ffffff", relief="flat", bd=0, cursor="hand2",
+                  padx=38, pady=14, command=self.log_now).pack(pady=(12, 14))
+        tk.Label(box, text="Opens Med Check here. This screen clears by itself once the dose is logged,\non this PC or on your phone.",
+                 font=("Segoe UI", 13), fg="#9aa3b0", bg="#14171c", justify="center").pack(pady=(0, 10))
+        tk.Button(box, text="Already logged it? Check now", font=("Segoe UI", 11, "underline"), relief="flat", fg="#9aa3b0",
+                  bg="#14171c", activebackground="#14171c", activeforeground="#eef0f3", bd=0, cursor="hand2",
+                  command=self.check_now).pack()
         self.note = tk.Label(box, text="", font=("Segoe UI", 12), fg="#9aa3b0", bg="#14171c")
-        self.note.pack(pady=(0, 18))
-        tk.Button(box, text="I've logged it – check now", font=("Segoe UI", 13), command=self.check_now, padx=14, pady=6).pack()
+        self.note.pack(pady=(6, 0))
+        tk.Frame(box, bg="#2a2f38", height=1, width=560).pack(pady=(30, 24))
+        tk.Label(box, text="Not ready to take it yet?", font=("Segoe UI", 17, "bold"), fg="#eef0f3", bg="#14171c").pack()
+        tk.Label(box, text="Pick a snooze time.", font=("Segoe UI", 13), fg="#9aa3b0", bg="#14171c").pack(pady=(2, 12))
+        row = tk.Frame(box, bg="#14171c")
+        row.pack()
+        self.snooze_btns = {}
+        for mins in SNOOZE_CHOICES:
+            label = "1 hour" if mins == 60 else f"{mins} minutes"
+            b = tk.Button(row, text=label, font=("Segoe UI", 12), fg="#eef0f3", bg="#2a2f38", activebackground="#3a414d",
+                          activeforeground="#ffffff", relief="flat", bd=0, cursor="hand2", padx=16, pady=7,
+                          command=lambda m=mins: self._ask_reason(m))
+            b.pack(side="left", padx=6)
+            self.snooze_btns[mins] = b
         self.snooze_box = tk.Frame(box, bg="#14171c")
-        self.snooze_box.pack(pady=(34, 0))
-        tk.Button(self.snooze_box, text="I can't right now", font=("Segoe UI", 10), relief="flat", fg="#9aa3b0", bg="#14171c",
-                  activebackground="#14171c", activeforeground="#eef0f3", bd=0, command=self._ask_reason).pack()
+        self.snooze_box.pack(pady=(14, 0))
         if self.demo:
             win.bind("<Escape>", lambda e: self.root.destroy())
             self.note.configure(text="Demo: press Esc to close.")
         win.focus_force()
         self._keep_on_top()
 
-    def _ask_reason(self):
-        tk = self.tk
-        for child in self.snooze_box.winfo_children():
-            child.destroy()
-        tk.Label(self.snooze_box, text=f"Why not? (at least {MIN_REASON} characters; this is recorded)", font=("Segoe UI", 11),
-                 fg="#9aa3b0", bg="#14171c").pack()
-        entry = tk.Entry(self.snooze_box, font=("Segoe UI", 13), width=44)
-        entry.pack(pady=8)
-        btn = tk.Button(self.snooze_box, text=f"Snooze {SNOOZE_MIN} minutes", font=("Segoe UI", 11), state="disabled",
-                        command=lambda: self._snooze(entry.get().strip()))
-        btn.pack()
-        entry.bind("<KeyRelease>", lambda e: btn.configure(state="normal" if len(entry.get().strip()) >= MIN_REASON else "disabled"))
-        entry.focus_set()
-
-    def _snooze(self, reason):
-        if not self.current or len(reason) < MIN_REASON:
+    def log_now(self):
+        """Open Med Check and stay out of the way for a few minutes so the session can be done here."""
+        if not self.current:
             return
-        now = dt.datetime.now()
         key = self.current[0]
-        self.snoozed[key] = now + dt.timedelta(minutes=SNOOZE_MIN)
+        self.snoozed[key] = dt.datetime.now() + dt.timedelta(minutes=LOG_GRACE_MIN)
         self.hide()
         if self.demo:
             self.root.destroy()
             return
-        record_override(key, reason, now)
+        try:
+            import webbrowser
+            webbrowser.open(SITE_URL)
+        except Exception:
+            pass
+
+    def _ask_reason(self, mins):
+        tk = self.tk
+        for m, b in self.snooze_btns.items():
+            b.configure(bg="#4a6fa5" if m == mins else "#2a2f38")
+        for child in self.snooze_box.winfo_children():
+            child.destroy()
+        label = "1 hour" if mins == 60 else f"{mins} minutes"
+        tk.Label(self.snooze_box, text=f"Why not now? (at least {MIN_REASON} characters; this is recorded)", font=("Segoe UI", 11),
+                 fg="#9aa3b0", bg="#14171c").pack()
+        entry = tk.Entry(self.snooze_box, font=("Segoe UI", 13), width=44)
+        entry.pack(pady=8)
+        btn = tk.Button(self.snooze_box, text=f"Snooze for {label}", font=("Segoe UI", 11), state="disabled",
+                        command=lambda: self._snooze(entry.get().strip(), mins))
+        btn.pack()
+        self.snooze_confirm = btn
+        self.snooze_entry = entry
+        entry.bind("<KeyRelease>", lambda e: btn.configure(state="normal" if len(entry.get().strip()) >= MIN_REASON else "disabled"))
+        entry.bind("<Return>", lambda e: self._snooze(entry.get().strip(), mins))
+        entry.focus_set()
+
+    def _snooze(self, reason, mins):
+        if not self.current or len(reason) < MIN_REASON:
+            return
+        now = dt.datetime.now()
+        key = self.current[0]
+        self.snoozed[key] = now + dt.timedelta(minutes=mins)
+        self.hide()
+        if self.demo:
+            self.root.destroy()
+            return
+        record_override(key, f"{mins} min: {reason}", now)
 
     def hide(self):
         if self.win is not None:

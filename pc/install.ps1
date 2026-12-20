@@ -4,6 +4,10 @@ $ErrorActionPreference = 'Stop'
 $dir = Join-Path $env:USERPROFILE 'MedCheck'
 New-Item -ItemType Directory -Force $dir | Out-Null
 $script = Join-Path $dir 'medcheck_overlay.py'
+# stop a copy that is already running, so the new one replaces it
+Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" |
+  Where-Object { $_.CommandLine -like '*medcheck_overlay.py*' } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Copy-Item (Join-Path $PSScriptRoot 'medcheck_overlay.py') $script -Force
 
 $pyw = (Get-Command pythonw).Source

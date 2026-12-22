@@ -284,15 +284,24 @@ function net() {
   netReady.catch(() => { netReady = null; });
   return netReady;
 }
-const lookCanvas = document.createElement('canvas'); lookCanvas.width = lookCanvas.height = 224;
-async function embedFrame() {
-  const f = await net(); const vw = video.videoWidth, vh = video.videoHeight;
-  lookCanvas.getContext('2d', { willReadFrequently: true }).drawImage(video, vw * 0.08, vh * 0.15, vw * 0.84, vh * 0.70, 0, 0, 224, 224);
-  const t = tf.tidy(() => f.predict(tf.browser.fromPixels(lookCanvas).toFloat().div(127.5).sub(1).expandDims(0)).mean([1, 2]).squeeze());
-  const v = await t.data(); t.dispose();
-  let n = 0; for (const x of v) n += x * x; n = Math.sqrt(n) || 1;
-  return Float32Array.from(v, x => x / n);
+/* One look takes three views of the guide area at once: all of it, and two closer-in views of its middle.
+   A strip held further away than when it was taught then still fills one of the views. */
+const LOOK_VIEWS = [1, 0.72, 0.5], LOOK_N = 224;
+const lookCanvas = document.createElement('canvas'); lookCanvas.width = LOOK_N; lookCanvas.height = LOOK_N * LOOK_VIEWS.length;
+async function embedViews(count) {
+  const f = await net(); const vw = video.videoWidth, vh = video.videoHeight, k = count || LOOK_VIEWS.length;
+  const c = lookCanvas.getContext('2d', { willReadFrequently: true });
+  const gx = vw * 0.08, gy = vh * 0.15, gw = vw * 0.84, gh = vh * 0.70;
+  for (let i = 0; i < k; i++) { const z = LOOK_VIEWS[i]; c.drawImage(video, gx + gw * (1 - z) / 2, gy + gh * (1 - z) / 2, gw * z, gh * z, 0, i * LOOK_N, LOOK_N, LOOK_N); }
+  const t = tf.tidy(() => f.predict(tf.browser.fromPixels(lookCanvas).slice([0, 0, 0], [k * LOOK_N, LOOK_N, 3]).toFloat().div(127.5).sub(1).reshape([k, LOOK_N, LOOK_N, 3])).mean([1, 2]));
+  const v = t.dataSync(); t.dispose(); const d = v.length / k; const out = [];
+  for (let i = 0; i < k; i++) {
+    const row = v.subarray(i * d, (i + 1) * d); let n = 0; for (const x of row) n += x * x; n = Math.sqrt(n) || 1;
+    out.push(Float32Array.from(row, x => x / n));
+  }
+  return out;
 }
+const embedFrame = async () => (await embedViews(1))[0];
 async function loadExamples() { if (!examples) examples = await tx('examples', 'readonly', st => st.getAll()); return examples; }
 async function addExample(key, vec) {
   const e = { id: key + '#' + Date.now() + '#' + Math.random().toString(36).slice(2, 7), key, vec };
@@ -327,16 +336,18 @@ async function startLooking(onMatch, onScore) {
   while (run === looking) {
     if (video.readyState >= 2 && video.videoWidth) {
       const t0 = performance.now();
-      let r = null; try { r = classify(await embedFrame(), valid); } catch (e) {}
+      // each view is judged by the same rule; the most certain passing view is used
+      const passes = x => !!x && x.key !== NONE && x.score >= (cfg.lookMin || 0.8) && x.score - x.next >= 0.03;
+      let r = null; try { const rs = (await embedViews()).map(v => classify(v, valid)); r = rs.filter(passes).sort((x, y) => y.score - x.score)[0] || rs[0]; } catch (e) {}
       lookMs = Math.round(performance.now() - t0);
       if (run !== looking) break;
-      const ok = !!r && r.key !== NONE && r.score >= (cfg.lookMin || 0.8) && r.score - r.next >= 0.03;
+      const ok = passes(r);
       if (ok && r.key === streakKey) streak++; else { streakKey = ok ? r.key : null; streak = ok ? 1 : 0; }
       if (onScore) onScore(r, ok);
       const sure = ok && r.score >= Math.min(0.97, (cfg.lookMin || 0.8) + 0.1) && r.score - r.next >= 0.1;
       if (ok && (sure || streak >= 2)) { const now = Date.now(); if (now - (seenAt[r.key] || 0) > 2500) onMatch(r.key, r.score, streak); seenAt[r.key] = now; }
     }
-    await new Promise(r => setTimeout(r, 20));
+    await new Promise(r => setTimeout(r, 8));
   }
 }
 
@@ -635,7 +646,7 @@ async function renderSetup() {
     '<label for="keep">Keep recordings for (days)</label><input type="number" id="keep" min="1" max="90" value="' + (cfg.keepDays || 14) + '">' +
     '<label for="lookmin">How sure it must be about a look: <span id="lookminval"></span></label><input type="range" id="lookmin" min="0.6" max="0.95" step="0.01" style="width:100%">' +
     '<p class="muted">Raise this if strips are confused with each other; lower it if a taught strip is not recognised.</p>' +
-    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 9.</p></div>';
+    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 10.</p></div>';
   const y = Object.assign(syncDefaults(), cfg.sync || {});
   html += '<div class="card"><h2>4. Sync with your other devices</h2><p class="muted">Shares your medication times and dose log between your devices, and lets your PC and reminders know when a dose has been logged. They are kept as private values on your GitHub repository. Recordings and taught looks stay on each device, and so does the access token.</p>' +
     '<label for="syowner">GitHub account</label><input type="text" id="syowner" autocapitalize="off" autocomplete="off" value="' + esc(y.owner) + '">' +
@@ -829,8 +840,14 @@ async function startSession(dose) {
     if (item.scannedAt) return;
     item.scannedAt = Date.now(); item.how = how; flash('ok', item.name + ' confirmed'); afterScan();
   };
-  startScanning(key => onSeen(key, 'name'), null, () => session ? textPause(session.items.filter(i => !i.scannedAt).map(i => i.key)) : 80);
-  startLooking((key, score, streak) => onSeen(key, 'look', score, streak));
+  // Reading text competes for the phone's attention, so when everything can be recognised by look it only joins in
+  // after a few seconds, as a fallback.
+  const sid = session.id, pauseNow = () => session ? textPause(session.items.filter(i => !i.scannedAt).map(i => i.key)) : 80;
+  const readText = () => { if (session && session.id === sid && session.items.some(i => !i.scannedAt)) startScanning(key => onSeen(key, 'name'), null, pauseNow); };
+  if (pauseNow() > 80) setTimeout(readText, 6000); else readText();
+  if ((await loadExamples()).length) $('#lookout').textContent = 'Getting ready to recognise…';
+  startLooking((key, score, streak) => onSeen(key, 'look', score, streak),
+    (r, ok) => { if (session) $('#lookout').textContent = session.items.every(i => i.scannedAt) ? '' : lookLabel(r, ok); });
 }
 async function endSession(complete) {
   if (!session) return;

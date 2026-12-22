@@ -1,23 +1,40 @@
 /* Strip reader: finds lines of print in a picture and reads them, wherever they are and whichever way they run.
    Two small models do the work (one finds text, one reads it); both run in the page, nothing is sent anywhere.
    Usage: await StripReader.load(); const lines = await StripReader.read(source, sx, sy, sw, sh);
-   Each line is { text, conf (0..1), h (letter height in source pixels) }. */
+   Each line is { text, conf (0..1), h (letter height in source pixels) }.
+   read() can be given onLine(line): it is called as each line is read, and returning true stops the read early.
+   StripReader.stats holds how long the last read took. */
 (function () {
   const BASE = new URL('.', document.currentScript.src).href;
+  window.StripReader = window.StripReader || {};
   const DET_SIDE = 960;      // the picture is shrunk so its longer side is at most this before looking for text
-  const MAX_LINES = 12;      // read at most this many lines per picture (largest first)
+  const MAX_LINES = 40;      // lines considered per picture (largest first)
+  const BUDGET_MS = 260;     // time spent reading lines per picture; lines not reached are read first next time
+  const WIDTHS = [64, 96, 128, 176, 240, 320, 432, 576];   // line pictures are padded to one of these widths
   const REC_H = 48;          // height the reading model expects
   let ready = null, det = null, rec = null, dict = null;
+  const stats = { det: 0, rec: 0, lines: 0, runs: 0, total: 0, provider: 'wasm' };
+  let cursor = 0;
   const work = document.createElement('canvas'), small = document.createElement('canvas'), line = document.createElement('canvas');
 
   function load() {
     if (!ready) ready = (async () => {
       ort.env.wasm.wasmPaths = BASE; ort.env.wasm.numThreads = 1;
-      try { ort.env.wasm.proxy = true; } catch (e) {}
-      const opt = { executionProviders: ['wasm'], graphOptimizationLevel: 'all' };
-      [det, rec] = await Promise.all([ort.InferenceSession.create(BASE + 'en_det.onnx', opt), ort.InferenceSession.create(BASE + 'en_rec.onnx', opt)]);
+      // Use the graphics card where the browser offers it (much faster); otherwise the ordinary route, in a background worker.
+      let gpu = false;
+      try { gpu = StripReader.allowGpu !== false && !!navigator.gpu && !/iPhone|iPad|iPod/.test(navigator.userAgent) && !!(await navigator.gpu.requestAdapter()); } catch (e) {}
+      const make = async providers => { const opt = { executionProviders: providers, graphOptimizationLevel: 'all' };
+        return Promise.all([ort.InferenceSession.create(BASE + 'en_det.onnx', opt), ort.InferenceSession.create(BASE + 'en_rec.onnx', opt)]); };
+      const triedGpu = gpu;
+      if (gpu) { try { [det, rec] = await make(['webgpu']); stats.provider = 'webgpu'; } catch (e) { gpu = false; stats.gpuError = String(e && e.message || e).slice(0, 200); } }
+      if (!gpu) { if (!triedGpu) ort.env.wasm.proxy = true; [det, rec] = await make(['wasm']); stats.provider = 'wasm'; }
       const txt = await (await fetch(BASE + 'en_dict.txt')).text();
       dict = [''].concat(txt.replace(/\r/g, '').split('\n').filter((l, i, a) => i < a.length - 1 || l.length)); dict.push(' ');
+      // on the graphics card each picture size is slow the first time; run the usual sizes once now, out of sight
+      if (stats.provider === 'webgpu') { try {
+        for (const [h, w] of [[720, 960], [544, 960], [960, 720]]) await det.run({ [det.inputNames[0]]: new ort.Tensor('float32', new Float32Array(3 * h * w), [1, 3, h, w]) });
+        for (const w of WIDTHS) await rec.run({ [rec.inputNames[0]]: new ort.Tensor('float32', new Float32Array(3 * REC_H * w), [1, 3, REC_H, w]) });
+      } catch (e) {} }
     })();
     ready.catch(() => { ready = null; });
     return ready;
@@ -68,40 +85,52 @@
     return { text: text.trim(), conf: n ? sum / n : 0 };
   }
 
-  async function readLine(w) {
+  /* Reads one line. Print may be upside down; `flipFirst` says which way up worked for the line before, so most
+     lines need only one pass. */
+  async function readLine(w, used, flipFirst) {
     const ctx = line.getContext('2d', { willReadFrequently: true });
+    const base = planes(ctx, w, REC_H, [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]);
     const run = async flip => {
-      const p = planes(ctx, w, REC_H, [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]);
-      if (flip) { const n = w * REC_H; for (let c = 0; c < 3; c++) p.subarray(c * n, (c + 1) * n).reverse(); }
+      const p = base.slice();   // a fresh copy each time: the numbers are handed over to the model and cannot be reused
+      if (flip) { const n = w * REC_H; for (let c = 0; c < 3; c++) for (let y = 0; y < REC_H; y++) { const o = c * n + y * w, o2 = c * n + (REC_H - 1 - y) * w; for (let x = 0; x < used; x++) p[o + x] = base[o2 + used - 1 - x]; } }
       const out = (await rec.run({ [rec.inputNames[0]]: new ort.Tensor('float32', p, [1, 3, REC_H, w]) }))[rec.outputNames[0]];
-      return decode(out.data, out.dims[1], out.dims[2]);
+      stats.runs++;
+      return Object.assign(decode(out.data, out.dims[1], out.dims[2]), { flip });
     };
-    let r = await run(false);
-    if (r.conf < 0.85 || r.text.length < 3) { const f = await run(true); if (f.conf > r.conf && f.text.length >= r.text.length - 1) r = f; }   // print may be upside down
+    let r = await run(flipFirst);
+    if (r.conf < 0.85 || r.text.length < 3) { const f = await run(!flipFirst); if (f.conf > r.conf && f.text.length >= r.text.length - 1) r = f; }
     return r;
   }
 
   /* Reads the print inside the given part of a video frame, image or canvas. */
-  async function read(source, sx, sy, sw, sh) {
-    await load();
+  async function read(source, sx, sy, sw, sh, onLine) {
+    await load(); const t0 = performance.now(); stats.runs = 0;
     work.width = Math.round(sw); work.height = Math.round(sh);
     work.getContext('2d', { willReadFrequently: true }).drawImage(source, sx, sy, sw, sh, 0, 0, work.width, work.height);
     const k = Math.min(1, DET_SIDE / Math.max(sw, sh)), dw = Math.max(32, Math.round(sw * k / 32) * 32), dh = Math.max(32, Math.round(sh * k / 32) * 32);
     small.width = dw; small.height = dh; const sctx = small.getContext('2d', { willReadFrequently: true });
     sctx.imageSmoothingQuality = 'high'; sctx.drawImage(work, 0, 0, dw, dh);
     const out = (await det.run({ [det.inputNames[0]]: new ort.Tensor('float32', planes(sctx, dw, dh, [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]), [1, 3, dh, dw]) }))[det.outputNames[0]];
-    const fx = work.width / dw, fy = work.height / dh, lines = [];
-    for (const b of boxes(out.data, dw, dh)) {
-      const L = b.L * fx, H = b.H * fy; if (H < 7) continue;
-      const w = Math.max(24, Math.min(640, Math.round(L / H * REC_H)));
+    const fx = work.width / dw, fy = work.height / dh, lines = []; const t1 = performance.now(); let flip = false;
+    const found = boxes(out.data, dw, dh).filter(b => b.H * fy >= 7 && b.L * fx >= b.H * fy * 1.5), n = found.length;
+    // start where the last read left off, so a strip covered in print has every line read within a few pictures
+    let done = 0;
+    for (let i = 0; i < n; i++) {
+      if (done >= 3 && performance.now() - t1 > BUDGET_MS) break;
+      const b = found[(cursor + i) % n], L = b.L * fx, H = b.H * fy; done++;
+      const want = Math.max(24, Math.round(L / H * REC_H)), w = WIDTHS.find(x => x >= want) || WIDTHS[WIDTHS.length - 1], used = Math.min(want, w);
       line.width = w; line.height = REC_H; const c = line.getContext('2d', { willReadFrequently: true });
       c.imageSmoothingQuality = 'high'; c.setTransform(1, 0, 0, 1, 0, 0); c.fillStyle = '#808080'; c.fillRect(0, 0, w, REC_H);
-      c.translate(w / 2, REC_H / 2); c.scale(w / L, REC_H / H); c.rotate(-b.ang); c.translate(-b.cx * fx, -b.cy * fy); c.drawImage(work, 0, 0); c.setTransform(1, 0, 0, 1, 0, 0);
-      const r = await readLine(w);
-      if (r.text.length >= 2 && r.conf >= 0.5) lines.push({ text: r.text, conf: r.conf, h: Math.round(H) });
+      c.save(); c.beginPath(); c.rect(0, 0, used, REC_H); c.clip();
+      c.translate(used / 2, REC_H / 2); c.scale(used / L, REC_H / H); c.rotate(-b.ang); c.translate(-b.cx * fx, -b.cy * fy); c.drawImage(work, 0, 0); c.restore();
+      const r = await readLine(w, used, flip);
+      if (r.conf >= 0.85) flip = r.flip;
+      if (r.text.length >= 2 && r.conf >= 0.5) { const ln = { text: r.text, conf: r.conf, h: Math.round(H) }; lines.push(ln); if (onLine && onLine(ln)) break; }
     }
+    cursor = n ? (cursor + done) % n : 0;
+    const t2 = performance.now(); stats.det = Math.round(t1 - t0); stats.rec = Math.round(t2 - t1); stats.total = Math.round(t2 - t0); stats.lines = lines.length;
     return lines;
   }
 
-  window.StripReader = { load, read };
+  window.StripReader.load = load; window.StripReader.read = read; window.StripReader.stats = stats;
 })();

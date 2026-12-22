@@ -151,7 +151,7 @@
 </dialog>
 
 <script src="vendor/tf/tf.min.js"></script>
-<script src="vendor/ocr/ort.min.js"></script>
+<script src="vendor/ocr/ort22.webgpu.min.js"></script>
 <script src="vendor/ocr/reader.js"></script>
 <script>
 'use strict';
@@ -222,10 +222,20 @@ function wordsFor(key) {
 }
 function medName(key) { for (const d of cfg.doses) for (const m of d.meds) if (m.key === key) return m.name; return key; }
 /* Each medication has one or more phrases (comma separated); every word of a phrase must be visible. */
-function matchMeds(text) {
+function matchMeds(text, parts) {
   const n = normText(text); const tokens = n.split(' '); const squashed = n.replace(/ /g, '');
   const keys = new Set(); cfg.doses.forEach(d => d.meds.forEach(m => keys.add(m.key)));
-  return [...keys].filter(k => !(cfg.meds[k] || {}).manual && wordsFor(k).some(ph => ph.split(' ').every(w => wordSeen(w, tokens, squashed))));
+  return [...keys].filter(k => !(cfg.meds[k] || {}).manual && wordsFor(k).some(ph => ph.split(' ').every(w => wordSeen(w, tokens, squashed) || pieceSeen(w, k, keys, parts))));
+}
+/* A clear piece of a name also counts when it could only belong to one of your medications ("prop" can only be
+   Propranolol): a piece of six letters or more seen once, or a shorter one (four or five) seen in two separate reads. */
+function pieceSeen(word, key, keys, parts) {
+  if (word.length < 6 || !parts) return false;
+  const others = []; for (const k of keys) if (k !== key) wordsFor(k).forEach(ph => ph.split(' ').forEach(w => others.push(w)));
+  const fits = t => t.length >= 4 && t.length < word.length && word.includes(t) && !others.some(o => o.includes(t));
+  let short = 0;
+  for (const part of parts) { const toks = normText(part).split(' '); if (toks.some(t => t.length >= 6 && fits(t))) return true; if (toks.some(fits)) short++; }
+  return short >= 2;
 }
 
 /* ---------- storage: log + clips in IndexedDB ---------- */
@@ -631,7 +641,7 @@ async function renderSetup() {
   if (keys.length) html += '<div style="margin-top:12px"><button class="btn" id="testread">Test with the camera</button></div>';
   html += '</div><div class="card"><h2>3. Camera and recordings</h2><label for="camsel">Camera to use</label><select id="camsel"><option value="user">Front (faces you)</option><option value="environment">Back</option></select>' +
     '<label for="keep">Keep recordings for (days)</label><input type="number" id="keep" min="1" max="90" value="' + (cfg.keepDays || 14) + '">' +
-    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 13.</p></div>';
+    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 14.</p></div>';
   const y = Object.assign(syncDefaults(), cfg.sync || {});
   html += '<div class="card"><h2>4. Sync with your other devices</h2><p class="muted">Shares your medication times and dose log between your devices, and lets your PC and reminders know when a dose has been logged. They are kept as private values on your GitHub repository. Recordings and taught looks stay on each device, and so does the access token.</p>' +
     '<label for="syowner">GitHub account</label><input type="text" id="syowner" autocapitalize="off" autocomplete="off" value="' + esc(y.owner) + '">' +
@@ -684,37 +694,40 @@ function closeCamera() {
 }
 /* One read of the camera picture. Every other read looks at the middle of the picture enlarged, which is what
    makes small print on foil readable. Returns the lines of print it is reasonably sure of. */
-async function readFrame(zoom) {
-  const vw = video.videoWidth, vh = video.videoHeight; let lines;
-  if (!zoom) lines = await StripReader.read(video, 0, 0, vw, vh);
+async function readFrame(zoom, onLine) {
+  const vw = video.videoWidth, vh = video.videoHeight; let lines; const each = onLine && (l => l.conf >= 0.6 && onLine(l.text));
+  if (!zoom) lines = await StripReader.read(video, 0, 0, vw, vh, each);
   else {
     const sw = vw * 0.6, sh = vh * 0.6, k = Math.min(2, 1600 / sw); scanCanvas.width = Math.round(sw * k); scanCanvas.height = Math.round(sh * k);
     const c = scanCanvas.getContext('2d'); c.imageSmoothingQuality = 'high'; c.drawImage(video, vw * 0.2, vh * 0.2, sw, sh, 0, 0, scanCanvas.width, scanCanvas.height);
-    lines = await StripReader.read(scanCanvas, 0, 0, scanCanvas.width, scanCanvas.height);
+    lines = await StripReader.read(scanCanvas, 0, 0, scanCanvas.width, scanCanvas.height, each);
   }
   return lines.filter(l => l.conf >= 0.6).map(l => l.text);
 }
 /* Reads the guide area over and over; calls onMatch(key) for each medication name seen.
    Text from the last few seconds is pooled, so a two-word name can be caught a word at a time. */
-async function startScanning(onMatch, onText, pause) {
+async function startScanning(onMatch, onText, pause, stats) {
   const run = ++scanning; const seenAt = {}; let recent = []; let turnIdx = 0;
   $('#readout').textContent = 'Loading the text reader…';
   try { await ocr(); } catch (e) { if (run === scanning) $('#readout').textContent = 'The text reader could not load.'; return; }
   if (run === scanning) $('#readout').textContent = '';
   while (run === scanning) {
     if (video.readyState >= 2 && video.videoWidth) {
-      let text = '';
-      try { text = (await readFrame(turnIdx++ % 2 === 1)).join(' '); } catch (e) {}
+      // each line is checked the moment it is read, and the rest of the picture is skipped once a name is found
+      let text = '', hit = false;
+      const check = () => { const now = Date.now(), parts = recent.map(r => r.text).concat([text]);
+        for (const key of matchMeds(parts.join(' '), parts)) { if (now - (seenAt[key] || 0) < 2500) { seenAt[key] = now; continue; } seenAt[key] = now; hit = true; onMatch(key); } };
+      try { await readFrame(turnIdx++ % 2 === 1, line => { if (run !== scanning) return true; text += (text ? ' ' : '') + line; check(); return hit; }); } catch (e) {}
       if (run !== scanning) break;
+      if (stats) { stats.reads = (stats.reads || 0) + 1; stats.readMs = (stats.readMs || 0) + StripReader.stats.total; stats.provider = StripReader.stats.provider; }
       const now = Date.now();
       recent.push({ t: now, text }); recent = recent.filter(r => now - r.t < 4000);
       if (onText) onText(recent.map(r => r.text).join(' '));
-      for (const key of matchMeds(recent.map(r => r.text).join(' '))) { if (now - (seenAt[key] || 0) < 2500) { seenAt[key] = now; continue; } seenAt[key] = now; onMatch(key); }
     }
     await new Promise(r => setTimeout(r, pause ? pause() : 80));
   }
 }
-const textPause = () => 60;
+const textPause = () => 10;
 function flash(kind, text) {
   const f = $('#flash'); clearTimeout(flashTimer);
   f.className = 'flash' + (text ? ' show ' + kind : ''); f.textContent = text;
@@ -812,7 +825,7 @@ async function startSession(dose) {
     if (item.scannedAt) return;
     item.scannedAt = Date.now(); item.how = how; item.score = score; flash('ok', item.name + ' confirmed'); afterScan();
   };
-  startScanning(key => onSeen(key, 'name'), text => { if (session) $('#readout').textContent = session.items.every(i => i.scannedAt) ? '' : 'Reading: ' + (normText(text).slice(0, 120) || '(no print seen yet)'); }, () => session ? textPause(session.items.filter(i => !i.scannedAt).map(i => i.key)) : 80);
+  startScanning(key => onSeen(key, 'name'), text => { if (session) $('#readout').textContent = session.items.every(i => i.scannedAt) ? '' : 'Reading: ' + (normText(text).slice(0, 120) || '(no print seen yet)'); }, () => 10, session.stats);
 }
 async function endSession(complete) {
   if (!session) return;
@@ -821,8 +834,8 @@ async function endSession(complete) {
   // a short technical note of how long each step took, for finding slow spots (no pictures, nothing personal)
   try {
     const q = s.stats || {}; delete s.stats;
-    s.diag = { v: 13, be: tf.getBackend(), px: video.videoWidth + 'x' + video.videoHeight, net: netMs, cam: q.cam, ready: q.ready, first: q.first, n: q.n, avg: q.n ? Math.round(q.sum / q.n) : 0, max: q.max,
-      lm: lookFloor(), ex: Object.fromEntries(s.items.map(i => [i.key, countExamples(i.key)])), none: countExamples(NONE),
+    s.diag = { v: 14, be: tf.getBackend(), px: video.videoWidth + 'x' + video.videoHeight, net: netMs, cam: q.cam, ready: q.ready, first: q.first, n: q.n, avg: q.n ? Math.round(q.sum / q.n) : 0, max: q.max,
+      rd: [q.provider || '', q.reads || 0, q.reads ? Math.round(q.readMs / q.reads) : 0], ex: Object.fromEntries(s.items.map(i => [i.key, countExamples(i.key)])), none: countExamples(NONE),
       it: s.items.map(i => { const k = (q.keys || {})[i.key] || {}; return [i.key, i.how || '', i.scannedAt ? i.scannedAt - s.startedAt : 0, k.first || 0, k.looks || 0, Math.round((k.peak || 0) * 100), Math.round((k.gap || 0) * 100), Math.round((i.score || 0) * 100)]; }),
       other: Object.entries(q.keys || {}).filter(([k]) => !s.items.some(i => i.key === k)).map(([k, v]) => [k, v.looks, Math.round(v.peak * 100)]) };
   } catch (e) {}

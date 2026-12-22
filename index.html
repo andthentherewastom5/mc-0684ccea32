@@ -618,26 +618,20 @@ async function renderSetup() {
   let html = '<div class="card"><h2>1. Medication times</h2><p class="muted">One time per block, then one medication per line with its quantity.</p>' +
     '<textarea id="sched" placeholder="' + esc(EXAMPLE) + '">' + esc(cfg.scheduleText) + '</textarea>' +
     '<p id="schederr" class="muted" style="color:var(--bad)"></p><button class="btn primary" id="savesched">Save times</button></div>';
-  html += '<div class="card"><h2>2. What to look for on the packaging</h2><p class="muted">A medication is confirmed when the app reads one of these names printed on its strip or box. List every name that appears on the print, separated by commas: the brand name, the drug name, and any new brand your pharmacy gives you. Teaching a look is optional and only suits things that always look the same, such as a bottle; strips change too much from day to day.</p>';
+  html += '<div class="card"><h2>2. What to look for on the packaging</h2><p class="muted">A medication is confirmed when the app reads one of these names printed on its strip or box. List every name that appears on the print, separated by commas: the brand name, the drug name, and any new brand your pharmacy gives you. For anything with no readable print, tick "confirm by tapping instead".</p>';
   const keys = Object.keys(names);
   if (!keys.length) html += '<p class="muted">Save your medication times first.</p>';
   for (const k of keys) {
     const md = cfg.meds[k] || {};
     html += '<div class="medrow"><div style="flex:1;min-width:200px"><strong>' + esc(names[k]) + '</strong>' +
       '<input type="text" data-words="' + esc(k) + '" value="' + esc(md.words || names[k]) + '" style="margin-top:6px"' + (md.manual ? ' disabled' : '') + '></div>' +
-      '<div class="actions"><button class="btn" data-teach="' + esc(k) + '">Teach look</button>' +
-      (countExamples(k) ? '<span class="pill ok">' + countExamples(k) + ' looks</span><button class="link" data-forget="' + esc(k) + '">Clear</button>' : '<span class="pill">not taught</span>') +
+      '<div class="actions">' +
       '<label style="margin:0;font-weight:400"><input type="checkbox" data-manual="' + esc(k) + '"' + (md.manual ? ' checked' : '') + '> confirm by tapping instead</label></div></div>';
   }
-  if (keys.length) html += '<div class="medrow"><div style="flex:1;min-width:200px"><strong>Nothing (what to ignore)</strong><br><span class="muted">Teach the empty frame, your hand and your face, so they are not mistaken for a strip.</span></div>' +
-    '<div class="actions"><button class="btn" data-teach="' + NONE + '">Teach look</button>' +
-    (countExamples(NONE) ? '<span class="pill ok">' + countExamples(NONE) + ' looks</span><button class="link" data-forget="' + NONE + '">Clear</button>' : '<span class="pill warn">not taught</span>') + '</div></div>';
   if (keys.length) html += '<div style="margin-top:12px"><button class="btn" id="testread">Test with the camera</button></div>';
   html += '</div><div class="card"><h2>3. Camera and recordings</h2><label for="camsel">Camera to use</label><select id="camsel"><option value="user">Front (faces you)</option><option value="environment">Back</option></select>' +
     '<label for="keep">Keep recordings for (days)</label><input type="number" id="keep" min="1" max="90" value="' + (cfg.keepDays || 14) + '">' +
-    '<label for="lookmin">How sure it must be about a look: <span id="lookminval"></span></label><input type="range" id="lookmin" min="0.8" max="0.95" step="0.01" style="width:100%">' +
-    '<p class="muted">Only used for taught looks. Raise this if things are confused with each other.</p>' +
-    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 12.</p></div>';
+    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 13.</p></div>';
   const y = Object.assign(syncDefaults(), cfg.sync || {});
   html += '<div class="card"><h2>4. Sync with your other devices</h2><p class="muted">Shares your medication times and dose log between your devices, and lets your PC and reminders know when a dose has been logged. They are kept as private values on your GitHub repository. Recordings and taught looks stay on each device, and so does the access token.</p>' +
     '<label for="syowner">GitHub account</label><input type="text" id="syowner" autocapitalize="off" autocomplete="off" value="' + esc(y.owner) + '">' +
@@ -656,8 +650,6 @@ async function renderSetup() {
   const off = $('#syoff'); if (off) off.onclick = () => { delete cfg.sync; saveCfg(); renderSetup(); };
   $('#camsel').value = cfg.camera || 'user';
   $('#camsel').onchange = e => { cfg.camera = e.target.value; saveCfg(); };
-  const lm = $('#lookmin'); lm.value = lookFloor(); $('#lookminval').textContent = Math.round(lm.value * 100) + '%';
-  lm.oninput = () => { cfg.lookMin = +lm.value; $('#lookminval').textContent = Math.round(lm.value * 100) + '%'; saveCfg(); };
   $('#keep').onchange = e => { cfg.keepDays = Math.min(90, Math.max(1, +e.target.value || 14)); saveCfg(); };
   $('#savesched').onclick = () => {
     const text = $('#sched').value; const p = parseSchedule(text);
@@ -742,8 +734,6 @@ async function testRecognition() {
   startScanning(key => { seen[key] = 'by name'; draw(); flash('ok', medName(key) + ' recognised by name'); },
     text => { $('#readout').textContent = 'Reading: ' + (normText(text).slice(0, 160) || '(no text seen)'); },
     () => textPause([...new Set(cfg.doses.flatMap(d => d.meds.map(m => m.key)))]));
-  startLooking((key, score) => { seen[key] = 'by look'; draw(); flash('ok', medName(key) + ' recognised by look'); },
-    (r, ok) => { $('#lookout').textContent = lookLabel(r, ok) + (r ? ' · ' + lookMs + ' ms per look' : ''); });
 }
 
 /* ---------- teaching a look ---------- */
@@ -823,9 +813,6 @@ async function startSession(dose) {
     item.scannedAt = Date.now(); item.how = how; item.score = score; flash('ok', item.name + ' confirmed'); afterScan();
   };
   startScanning(key => onSeen(key, 'name'), text => { if (session) $('#readout').textContent = session.items.every(i => i.scannedAt) ? '' : 'Reading: ' + (normText(text).slice(0, 120) || '(no print seen yet)'); }, () => session ? textPause(session.items.filter(i => !i.scannedAt).map(i => i.key)) : 80);
-  if ((await loadExamples()).length) $('#lookout').textContent = 'Getting ready to recognise…';
-  startLooking((key, score, streak) => onSeen(key, 'look', score, streak),
-    (r, ok) => { if (session) $('#lookout').textContent = session.items.every(i => i.scannedAt) ? '' : lookLabel(r, ok); }, session.stats);
 }
 async function endSession(complete) {
   if (!session) return;
@@ -834,7 +821,7 @@ async function endSession(complete) {
   // a short technical note of how long each step took, for finding slow spots (no pictures, nothing personal)
   try {
     const q = s.stats || {}; delete s.stats;
-    s.diag = { v: 12, be: tf.getBackend(), px: video.videoWidth + 'x' + video.videoHeight, net: netMs, cam: q.cam, ready: q.ready, first: q.first, n: q.n, avg: q.n ? Math.round(q.sum / q.n) : 0, max: q.max,
+    s.diag = { v: 13, be: tf.getBackend(), px: video.videoWidth + 'x' + video.videoHeight, net: netMs, cam: q.cam, ready: q.ready, first: q.first, n: q.n, avg: q.n ? Math.round(q.sum / q.n) : 0, max: q.max,
       lm: lookFloor(), ex: Object.fromEntries(s.items.map(i => [i.key, countExamples(i.key)])), none: countExamples(NONE),
       it: s.items.map(i => { const k = (q.keys || {})[i.key] || {}; return [i.key, i.how || '', i.scannedAt ? i.scannedAt - s.startedAt : 0, k.first || 0, k.looks || 0, Math.round((k.peak || 0) * 100), Math.round((k.gap || 0) * 100), Math.round((i.score || 0) * 100)]; }),
       other: Object.entries(q.keys || {}).filter(([k]) => !s.items.some(i => i.key === k)).map(([k, v]) => [k, v.looks, Math.round(v.peak * 100)]) };
@@ -855,7 +842,6 @@ async function endSession(complete) {
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 purgeOldClips().catch(() => {}).then(render).then(() => {
   // warm up in the background so a session starts recognising straight away
-  loadExamples().then(ex => { if (ex.length) net().catch(() => {}); }).catch(() => {});
   if (cfg.doses.length) setTimeout(() => ocr().catch(() => {}), 1500);
   syncSoon();
 });

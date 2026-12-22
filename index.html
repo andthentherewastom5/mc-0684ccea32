@@ -269,9 +269,10 @@ async function purgeOldClips() {
 /* An image model turns the guide area into a fingerprint (a list of numbers). Teaching stores fingerprints
    per medication; recognising compares the live fingerprint with the stored ones. */
 const NONE = '__none__';
-let netReady = null, examples = null, looking = 0, lookMs = 0;
+let netReady = null, examples = null, looking = 0, lookMs = 0, netMs = 0;
 function net() {
   if (!netReady) netReady = (async () => {
+    const t0 = performance.now();
     const m = await tf.loadLayersModel('indexeddb://medcheck-net').catch(async () => {
       const fresh = await tf.loadLayersModel(new URL('vendor/tf/mobilenet/model.json', location.href).href);
       fresh.save('indexeddb://medcheck-net').catch(() => {});
@@ -279,29 +280,21 @@ function net() {
     });
     const f = tf.model({ inputs: m.inputs, outputs: m.getLayer('conv_pw_13_relu').output });
     tf.tidy(() => { f.predict(tf.zeros([1, 224, 224, 3])); });
+    netMs = Math.round(performance.now() - t0);
     return f;
   })();
   netReady.catch(() => { netReady = null; });
   return netReady;
 }
-/* One look takes three views of the guide area at once: all of it, and two closer-in views of its middle.
-   A strip held further away than when it was taught then still fills one of the views. */
-const LOOK_VIEWS = [1, 0.72, 0.5], LOOK_N = 224;
-const lookCanvas = document.createElement('canvas'); lookCanvas.width = LOOK_N; lookCanvas.height = LOOK_N * LOOK_VIEWS.length;
-async function embedViews(count) {
-  const f = await net(); const vw = video.videoWidth, vh = video.videoHeight, k = count || LOOK_VIEWS.length;
-  const c = lookCanvas.getContext('2d', { willReadFrequently: true });
-  const gx = vw * 0.08, gy = vh * 0.15, gw = vw * 0.84, gh = vh * 0.70;
-  for (let i = 0; i < k; i++) { const z = LOOK_VIEWS[i]; c.drawImage(video, gx + gw * (1 - z) / 2, gy + gh * (1 - z) / 2, gw * z, gh * z, 0, i * LOOK_N, LOOK_N, LOOK_N); }
-  const t = tf.tidy(() => f.predict(tf.browser.fromPixels(lookCanvas).slice([0, 0, 0], [k * LOOK_N, LOOK_N, 3]).toFloat().div(127.5).sub(1).reshape([k, LOOK_N, LOOK_N, 3])).mean([1, 2]));
-  const v = t.dataSync(); t.dispose(); const d = v.length / k; const out = [];
-  for (let i = 0; i < k; i++) {
-    const row = v.subarray(i * d, (i + 1) * d); let n = 0; for (const x of row) n += x * x; n = Math.sqrt(n) || 1;
-    out.push(Float32Array.from(row, x => x / n));
-  }
-  return out;
+const lookCanvas = document.createElement('canvas'); lookCanvas.width = lookCanvas.height = 224;
+async function embedFrame() {
+  const f = await net(); const vw = video.videoWidth, vh = video.videoHeight;
+  lookCanvas.getContext('2d', { willReadFrequently: true }).drawImage(video, vw * 0.08, vh * 0.15, vw * 0.84, vh * 0.70, 0, 0, 224, 224);
+  const t = tf.tidy(() => f.predict(tf.browser.fromPixels(lookCanvas).toFloat().div(127.5).sub(1).expandDims(0)).mean([1, 2]).squeeze());
+  const v = await t.data(); t.dispose();
+  let n = 0; for (const x of v) n += x * x; n = Math.sqrt(n) || 1;
+  return Float32Array.from(v, x => x / n);
 }
-const embedFrame = async () => (await embedViews(1))[0];
 async function loadExamples() { if (!examples) examples = await tx('examples', 'readonly', st => st.getAll()); return examples; }
 async function addExample(key, vec) {
   const e = { id: key + '#' + Date.now() + '#' + Math.random().toString(36).slice(2, 7), key, vec };
@@ -327,27 +320,32 @@ function classify(vec, valid) {
 }
 /* Looks at the guide area continuously; calls onMatch(key, score, streak) as soon as a medication is seen with
    high certainty, or twice running with ordinary certainty, clearly ahead of other taught items and "nothing". */
-async function startLooking(onMatch, onScore) {
-  const run = ++looking; await loadExamples();
+async function startLooking(onMatch, onScore, stats) {
+  const run = ++looking; const began = performance.now(); await loadExamples();
   const valid = new Set([NONE]); cfg.doses.forEach(d => d.meds.forEach(m => valid.add(m.key)));
   if (!examples.some(e => e.key !== NONE && valid.has(e.key))) return;
   try { await net(); } catch (e) { return; }
+  if (stats) { stats.ready = Math.round(performance.now() - began); stats.n = 0; stats.sum = 0; stats.max = 0; stats.keys = {}; }
   let streakKey = null, streak = 0; const seenAt = {};
   while (run === looking) {
     if (video.readyState >= 2 && video.videoWidth) {
       const t0 = performance.now();
-      // each view is judged by the same rule; the most certain passing view is used
-      const passes = x => !!x && x.key !== NONE && x.score >= (cfg.lookMin || 0.8) && x.score - x.next >= 0.03;
-      let r = null; try { const rs = (await embedViews()).map(v => classify(v, valid)); r = rs.filter(passes).sort((x, y) => y.score - x.score)[0] || rs[0]; } catch (e) {}
+      let r = null; try { r = classify(await embedFrame(), valid); } catch (e) {}
       lookMs = Math.round(performance.now() - t0);
       if (run !== looking) break;
-      const ok = passes(r);
+      if (stats && r) {
+        const at = Math.round(performance.now() - began);
+        if (!stats.n) stats.first = at;
+        stats.n++; stats.sum += lookMs; if (lookMs > stats.max) stats.max = lookMs;
+        if (r.key !== NONE) { const k = stats.keys[r.key] = stats.keys[r.key] || { first: at, looks: 0, peak: 0, gap: 1 }; k.looks++; if (r.score > k.peak) { k.peak = r.score; k.gap = r.score - r.next; } k.last = at; }
+      }
+      const ok = !!r && r.key !== NONE && r.score >= (cfg.lookMin || 0.8) && r.score - r.next >= 0.03;
       if (ok && r.key === streakKey) streak++; else { streakKey = ok ? r.key : null; streak = ok ? 1 : 0; }
       if (onScore) onScore(r, ok);
       const sure = ok && r.score >= Math.min(0.97, (cfg.lookMin || 0.8) + 0.1) && r.score - r.next >= 0.1;
       if (ok && (sure || streak >= 2)) { const now = Date.now(); if (now - (seenAt[r.key] || 0) > 2500) onMatch(r.key, r.score, streak); seenAt[r.key] = now; }
     }
-    await new Promise(r => setTimeout(r, 8));
+    await new Promise(r => setTimeout(r, 20));
   }
 }
 
@@ -399,10 +397,10 @@ function touchCfg() { cfg.cfgUpdated = Date.now(); saveCfg(); }
 const modOf = e => e.mod || e.endedAt || e.startedAt || 0;
 const packSession = e => ({ id: e.id, d: e.doseId, k: e.occKey, a: e.startedAt, b: e.endedAt, st: e.status === 'complete' ? 1 : 0,
   w: e.wrong && e.wrong.length ? e.wrong : undefined, e: e.edited ? 1 : undefined, h: e.byHand ? 1 : undefined, m: modOf(e),
-  c: e.hasClip || e.remoteClip ? 1 : undefined, i: (e.items || []).map(i => [i.key, i.qty, i.scannedAt || 0]) });
+  c: e.hasClip || e.remoteClip ? 1 : undefined, i: (e.items || []).map(i => [i.key, i.qty, i.scannedAt || 0]), g: e.diag });
 const unpackSession = r => ({ id: r.id, doseId: r.d, occKey: r.k, startedAt: r.a, endedAt: r.b, status: r.st ? 'complete' : 'abandoned', wrong: r.w || [],
   edited: !!r.e, byHand: !!r.h, mod: r.m, hasClip: false, remoteClip: !!r.c,
-  items: (r.i || []).map(x => ({ key: x[0], name: medName(x[0]), qty: x[1], scannedAt: x[2] || null })) });
+  diag: r.g, items: (r.i || []).map(x => ({ key: x[0], name: medName(x[0]), qty: x[1], scannedAt: x[2] || null })) });
 const delSession = id => tx('sessions', 'readwrite', st => st.delete(id));
 function addTomb(id) { (cfg.tombs = cfg.tombs || []).push({ id, at: Date.now() }); saveCfg(); }
 
@@ -646,7 +644,7 @@ async function renderSetup() {
     '<label for="keep">Keep recordings for (days)</label><input type="number" id="keep" min="1" max="90" value="' + (cfg.keepDays || 14) + '">' +
     '<label for="lookmin">How sure it must be about a look: <span id="lookminval"></span></label><input type="range" id="lookmin" min="0.6" max="0.95" step="0.01" style="width:100%">' +
     '<p class="muted">Raise this if strips are confused with each other; lower it if a taught strip is not recognised.</p>' +
-    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 10.</p></div>';
+    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 11.</p></div>';
   const y = Object.assign(syncDefaults(), cfg.sync || {});
   html += '<div class="card"><h2>4. Sync with your other devices</h2><p class="muted">Shares your medication times and dose log between your devices, and lets your PC and reminders know when a dose has been logged. They are kept as private values on your GitHub repository. Recordings and taught looks stay on each device, and so does the access token.</p>' +
     '<label for="syowner">GitHub account</label><input type="text" id="syowner" autocapitalize="off" autocomplete="off" value="' + esc(y.owner) + '">' +
@@ -810,8 +808,9 @@ async function startSession(dose) {
     items: dose.meds.map(m => ({ key: m.key, name: m.name, qty: m.qty, scannedAt: null, manual: !!(cfg.meds[m.key] || {}).manual })) };
   $('#camtitle').textContent = dose.id + ' dose'; $('#camcancel').textContent = 'Cancel'; $('#camdone').textContent = 'End session';
   $('#camcancel').onclick = () => endSession(false); $('#camdone').onclick = () => endSession(true);
+  const tapped = performance.now();
   try { await openCamera(); } catch (e) { session = null; return alert(e.message || 'Could not open the camera.'); }
-  session.startedAt = Date.now();
+  session.startedAt = Date.now(); session.stats = { cam: Math.round(performance.now() - tapped) };
   chunks = []; recorder = null;
   if (window.MediaRecorder) {
     const mime = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].find(t => MediaRecorder.isTypeSupported(t));
@@ -838,21 +837,25 @@ async function startSession(dose) {
       return flash('bad', label + ' is NOT part of this dose');
     }
     if (item.scannedAt) return;
-    item.scannedAt = Date.now(); item.how = how; flash('ok', item.name + ' confirmed'); afterScan();
+    item.scannedAt = Date.now(); item.how = how; item.score = score; flash('ok', item.name + ' confirmed'); afterScan();
   };
-  // Reading text competes for the phone's attention, so when everything can be recognised by look it only joins in
-  // after a few seconds, as a fallback.
-  const sid = session.id, pauseNow = () => session ? textPause(session.items.filter(i => !i.scannedAt).map(i => i.key)) : 80;
-  const readText = () => { if (session && session.id === sid && session.items.some(i => !i.scannedAt)) startScanning(key => onSeen(key, 'name'), null, pauseNow); };
-  if (pauseNow() > 80) setTimeout(readText, 6000); else readText();
+  startScanning(key => onSeen(key, 'name'), null, () => session ? textPause(session.items.filter(i => !i.scannedAt).map(i => i.key)) : 80);
   if ((await loadExamples()).length) $('#lookout').textContent = 'Getting ready to recognise…';
   startLooking((key, score, streak) => onSeen(key, 'look', score, streak),
-    (r, ok) => { if (session) $('#lookout').textContent = session.items.every(i => i.scannedAt) ? '' : lookLabel(r, ok); });
+    (r, ok) => { if (session) $('#lookout').textContent = session.items.every(i => i.scannedAt) ? '' : lookLabel(r, ok); }, session.stats);
 }
 async function endSession(complete) {
   if (!session) return;
   const s = session; session = null; clearInterval(recTimer);
   s.endedAt = Date.now(); s.status = complete ? 'complete' : 'abandoned';
+  // a short technical note of how long each step took, for finding slow spots (no pictures, nothing personal)
+  try {
+    const q = s.stats || {}; delete s.stats;
+    s.diag = { v: 11, be: tf.getBackend(), px: video.videoWidth + 'x' + video.videoHeight, net: netMs, cam: q.cam, ready: q.ready, first: q.first, n: q.n, avg: q.n ? Math.round(q.sum / q.n) : 0, max: q.max,
+      lm: cfg.lookMin || 0.8, ex: Object.fromEntries(s.items.map(i => [i.key, countExamples(i.key)])), none: countExamples(NONE),
+      it: s.items.map(i => { const k = (q.keys || {})[i.key] || {}; return [i.key, i.how || '', i.scannedAt ? i.scannedAt - s.startedAt : 0, k.first || 0, k.looks || 0, Math.round((k.peak || 0) * 100), Math.round((k.gap || 0) * 100), Math.round((i.score || 0) * 100)]; }),
+      other: Object.entries(q.keys || {}).filter(([k]) => !s.items.some(i => i.key === k)).map(([k, v]) => [k, v.looks, Math.round(v.peak * 100)]) };
+  } catch (e) {}
   let blob = null;
   if (recorder && recorder.state !== 'inactive') {
     blob = await new Promise(res => { recorder.onstop = () => res(new Blob(chunks, { type: recorder.mimeType || 'video/mp4' })); recorder.stop(); });

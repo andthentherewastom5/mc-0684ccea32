@@ -151,7 +151,8 @@
 </dialog>
 
 <script src="vendor/tf/tf.min.js"></script>
-<script src="vendor/tess/tesseract.min.js"></script>
+<script src="vendor/ocr/ort.min.js"></script>
+<script src="vendor/ocr/reader.js"></script>
 <script>
 'use strict';
 /* ---------- helpers ---------- */
@@ -196,17 +197,8 @@ function parseSchedule(text) {
 }
 
 /* ---------- reading the packaging (text recognition, on this device) ---------- */
-let ocrReady = null;
-function ocr() {
-  if (!ocrReady) ocrReady = (async () => {
-    const base = new URL('vendor/tess/', location.href).href;
-    const w = await Tesseract.createWorker('eng', 1, { workerPath: base + 'worker.min.js', corePath: base, langPath: base, gzip: true });
-    await w.setParameters({ tessedit_pageseg_mode: '11' }); // sparse text: words scattered over a box
-    return w;
-  })();
-  ocrReady.catch(() => { ocrReady = null; });
-  return ocrReady;
-}
+/* The reader finds lines of print anywhere in the picture, at any angle, and reads them. */
+const ocr = () => StripReader.load();
 const normText = s => String(s).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 function lev(a, b) {
   const row = Array.from({ length: b.length + 1 }, (_, i) => i);
@@ -269,6 +261,7 @@ async function purgeOldClips() {
 /* An image model turns the guide area into a fingerprint (a list of numbers). Teaching stores fingerprints
    per medication; recognising compares the live fingerprint with the stored ones. */
 const NONE = '__none__';
+const lookFloor = () => Math.max(0.8, cfg.lookMin || 0.8);
 let netReady = null, examples = null, looking = 0, lookMs = 0, netMs = 0;
 function net() {
   if (!netReady) netReady = (async () => {
@@ -339,10 +332,10 @@ async function startLooking(onMatch, onScore, stats) {
         stats.n++; stats.sum += lookMs; if (lookMs > stats.max) stats.max = lookMs;
         if (r.key !== NONE) { const k = stats.keys[r.key] = stats.keys[r.key] || { first: at, looks: 0, peak: 0, gap: 1 }; k.looks++; if (r.score > k.peak) { k.peak = r.score; k.gap = r.score - r.next; } k.last = at; }
       }
-      const ok = !!r && r.key !== NONE && r.score >= (cfg.lookMin || 0.8) && r.score - r.next >= 0.03;
+      const ok = !!r && r.key !== NONE && r.score >= lookFloor() && r.score - r.next >= 0.03;
       if (ok && r.key === streakKey) streak++; else { streakKey = ok ? r.key : null; streak = ok ? 1 : 0; }
       if (onScore) onScore(r, ok);
-      const sure = ok && r.score >= Math.min(0.97, (cfg.lookMin || 0.8) + 0.1) && r.score - r.next >= 0.1;
+      const sure = ok && r.score >= Math.min(0.97, lookFloor() + 0.1) && r.score - r.next >= 0.1;
       if (ok && (sure || streak >= 2)) { const now = Date.now(); if (now - (seenAt[r.key] || 0) > 2500) onMatch(r.key, r.score, streak); seenAt[r.key] = now; }
     }
     await new Promise(r => setTimeout(r, 20));
@@ -625,7 +618,7 @@ async function renderSetup() {
   let html = '<div class="card"><h2>1. Medication times</h2><p class="muted">One time per block, then one medication per line with its quantity.</p>' +
     '<textarea id="sched" placeholder="' + esc(EXAMPLE) + '">' + esc(cfg.scheduleText) + '</textarea>' +
     '<p id="schederr" class="muted" style="color:var(--bad)"></p><button class="btn primary" id="savesched">Save times</button></div>';
-  html += '<div class="card"><h2>2. What to look for on the packaging</h2><p class="muted">A medication is confirmed when the app either reads its printed name (best for boxes) or recognises its look (best for foil strips). For names, add alternatives after a comma. For looks, press Teach look and show the strip; teach it again when the strip looks different, such as part-used or a new brand.</p>';
+  html += '<div class="card"><h2>2. What to look for on the packaging</h2><p class="muted">A medication is confirmed when the app reads one of these names printed on its strip or box. List every name that appears on the print, separated by commas: the brand name, the drug name, and any new brand your pharmacy gives you. Teaching a look is optional and only suits things that always look the same, such as a bottle; strips change too much from day to day.</p>';
   const keys = Object.keys(names);
   if (!keys.length) html += '<p class="muted">Save your medication times first.</p>';
   for (const k of keys) {
@@ -642,9 +635,9 @@ async function renderSetup() {
   if (keys.length) html += '<div style="margin-top:12px"><button class="btn" id="testread">Test with the camera</button></div>';
   html += '</div><div class="card"><h2>3. Camera and recordings</h2><label for="camsel">Camera to use</label><select id="camsel"><option value="user">Front (faces you)</option><option value="environment">Back</option></select>' +
     '<label for="keep">Keep recordings for (days)</label><input type="number" id="keep" min="1" max="90" value="' + (cfg.keepDays || 14) + '">' +
-    '<label for="lookmin">How sure it must be about a look: <span id="lookminval"></span></label><input type="range" id="lookmin" min="0.6" max="0.95" step="0.01" style="width:100%">' +
-    '<p class="muted">Raise this if strips are confused with each other; lower it if a taught strip is not recognised.</p>' +
-    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 11.</p></div>';
+    '<label for="lookmin">How sure it must be about a look: <span id="lookminval"></span></label><input type="range" id="lookmin" min="0.8" max="0.95" step="0.01" style="width:100%">' +
+    '<p class="muted">Only used for taught looks. Raise this if things are confused with each other.</p>' +
+    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 12.</p></div>';
   const y = Object.assign(syncDefaults(), cfg.sync || {});
   html += '<div class="card"><h2>4. Sync with your other devices</h2><p class="muted">Shares your medication times and dose log between your devices, and lets your PC and reminders know when a dose has been logged. They are kept as private values on your GitHub repository. Recordings and taught looks stay on each device, and so does the access token.</p>' +
     '<label for="syowner">GitHub account</label><input type="text" id="syowner" autocapitalize="off" autocomplete="off" value="' + esc(y.owner) + '">' +
@@ -663,7 +656,7 @@ async function renderSetup() {
   const off = $('#syoff'); if (off) off.onclick = () => { delete cfg.sync; saveCfg(); renderSetup(); };
   $('#camsel').value = cfg.camera || 'user';
   $('#camsel').onchange = e => { cfg.camera = e.target.value; saveCfg(); };
-  const lm = $('#lookmin'); lm.value = cfg.lookMin || 0.8; $('#lookminval').textContent = Math.round(lm.value * 100) + '%';
+  const lm = $('#lookmin'); lm.value = lookFloor(); $('#lookminval').textContent = Math.round(lm.value * 100) + '%';
   lm.oninput = () => { cfg.lookMin = +lm.value; $('#lookminval').textContent = Math.round(lm.value * 100) + '%'; saveCfg(); };
   $('#keep').onchange = e => { cfg.keepDays = Math.min(90, Math.max(1, +e.target.value || 14)); saveCfg(); };
   $('#savesched').onclick = () => {
@@ -697,38 +690,29 @@ function closeCamera() {
   stream = null; video.srcObject = null;
   $('#cam').classList.remove('open'); $('#rec').hidden = true; $('#readout').textContent = ''; $('#lookout').textContent = ''; flash('', '');
 }
-/* Grabs the area inside the dashed guide, turned by `angle`, enlarged, in grey with the contrast stretched
-   (foil strips have small, faint print that often runs sideways). */
-const SCAN_ANGLES = [0, 90, 0, 270];
-function grabFrame(angle) {
-  const vw = video.videoWidth, vh = video.videoHeight; const sx = vw * 0.06, sy = vh * 0.12, sw = vw * 0.88, sh = vh * 0.76;
-  const scale = Math.min(2, 1600 / sw); const w = Math.round(sw * scale), h = Math.round(sh * scale);
-  const turn = angle === 90 || angle === 270;
-  scanCanvas.width = turn ? h : w; scanCanvas.height = turn ? w : h;
-  const c = scanCanvas.getContext('2d', { willReadFrequently: true });
-  c.save(); c.translate(scanCanvas.width / 2, scanCanvas.height / 2); c.rotate(angle * Math.PI / 180);
-  c.imageSmoothingQuality = 'high'; c.drawImage(video, sx, sy, sw, sh, -w / 2, -h / 2, w, h); c.restore();
-  const img = c.getImageData(0, 0, scanCanvas.width, scanCanvas.height); const d = img.data; const hist = new Uint32Array(256);
-  for (let i = 0; i < d.length; i += 4) { const g = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8; d[i] = g; hist[g]++; }
-  const n = d.length / 4; let lo = 0, hi = 255, acc = 0;
-  for (; lo < 255; lo++) { acc += hist[lo]; if (acc > n * 0.02) break; }
-  acc = 0; for (; hi > 0; hi--) { acc += hist[hi]; if (acc > n * 0.02) break; }
-  const k = 255 / Math.max(40, hi - lo);
-  for (let i = 0; i < d.length; i += 4) { let g = (d[i] - lo) * k; g = g < 0 ? 0 : g > 255 ? 255 : g; d[i] = d[i + 1] = d[i + 2] = g; }
-  c.putImageData(img, 0, 0);
+/* One read of the camera picture. Every other read looks at the middle of the picture enlarged, which is what
+   makes small print on foil readable. Returns the lines of print it is reasonably sure of. */
+async function readFrame(zoom) {
+  const vw = video.videoWidth, vh = video.videoHeight; let lines;
+  if (!zoom) lines = await StripReader.read(video, 0, 0, vw, vh);
+  else {
+    const sw = vw * 0.6, sh = vh * 0.6, k = Math.min(2, 1600 / sw); scanCanvas.width = Math.round(sw * k); scanCanvas.height = Math.round(sh * k);
+    const c = scanCanvas.getContext('2d'); c.imageSmoothingQuality = 'high'; c.drawImage(video, vw * 0.2, vh * 0.2, sw, sh, 0, 0, scanCanvas.width, scanCanvas.height);
+    lines = await StripReader.read(scanCanvas, 0, 0, scanCanvas.width, scanCanvas.height);
+  }
+  return lines.filter(l => l.conf >= 0.6).map(l => l.text);
 }
 /* Reads the guide area over and over; calls onMatch(key) for each medication name seen.
    Text from the last few seconds is pooled, so a two-word name can be caught a word at a time. */
 async function startScanning(onMatch, onText, pause) {
   const run = ++scanning; const seenAt = {}; let recent = []; let turnIdx = 0;
   $('#readout').textContent = 'Loading the text reader…';
-  let w; try { w = await ocr(); } catch (e) { if (run === scanning) $('#readout').textContent = 'The text reader could not load.'; return; }
+  try { await ocr(); } catch (e) { if (run === scanning) $('#readout').textContent = 'The text reader could not load.'; return; }
   if (run === scanning) $('#readout').textContent = '';
   while (run === scanning) {
     if (video.readyState >= 2 && video.videoWidth) {
-      grabFrame(SCAN_ANGLES[turnIdx++ % SCAN_ANGLES.length]);
       let text = '';
-      try { text = (await w.recognize(scanCanvas)).data.text || ''; } catch (e) {}
+      try { text = (await readFrame(turnIdx++ % 2 === 1)).join(' '); } catch (e) {}
       if (run !== scanning) break;
       const now = Date.now();
       recent.push({ t: now, text }); recent = recent.filter(r => now - r.t < 4000);
@@ -738,8 +722,7 @@ async function startScanning(onMatch, onText, pause) {
     await new Promise(r => setTimeout(r, pause ? pause() : 80));
   }
 }
-/* Reading text is heavy work; when every medication involved can be recognised by look, do it only now and then. */
-const textPause = keys => keys.length && keys.every(k => (cfg.meds[k] || {}).manual || countExamples(k)) ? 1500 : 80;
+const textPause = () => 60;
 function flash(kind, text) {
   const f = $('#flash'); clearTimeout(flashTimer);
   f.className = 'flash' + (text ? ' show ' + kind : ''); f.textContent = text;
@@ -750,7 +733,7 @@ function flash(kind, text) {
 const lookLabel = (r, ok) => !r ? '' : 'Looks like: ' + (r.key === NONE ? 'nothing' : medName(r.key)) + ' (' + Math.round(r.score * 100) + '%)' + (ok || r.key === NONE ? '' : ', not sure enough');
 async function testRecognition() {
   $('#camtitle').textContent = 'Test recognition';
-  $('#camhint').textContent = 'Hold a box or strip inside the dashed frame. Tilt foil strips to avoid glare. Nothing is recorded.';
+  $('#camhint').textContent = 'Hold a strip or box still with the printed side facing the camera, in good light. The line below shows what it can read. Nothing is recorded.';
   const seen = {}; const draw = () => { $('#checklist').innerHTML = Object.keys(seen).map(k => '<li class="done"><span>' + esc(medName(k)) + '</span><span class="mark">✓ ' + seen[k] + '</span></li>').join(''); };
   draw(); $('#camcancel').textContent = 'Cancel'; $('#camdone').textContent = 'Done'; $('#camdone').disabled = false;
   const finish = () => { closeCamera(); renderSetup(); };
@@ -795,11 +778,11 @@ async function teachLook(key, name) {
 let session = null, recorder = null, chunks = [], recTimer = null;
 function drawChecklist() {
   $('#checklist').innerHTML = session.items.map((it, i) => '<li class="' + (it.scannedAt ? 'done' : '') + '"><span>' + it.qty + ' × ' + esc(it.name) + '</span>' +
-    (it.scannedAt ? '<span class="mark">✓ ' + hm(new Date(it.scannedAt)) + '</span>' : it.manual ? '<button class="btn" data-tick="' + i + '">Confirm</button>' : '<span class="mark">Show the box</span>') + '</li>').join('');
+    (it.scannedAt ? '<span class="mark">✓ ' + hm(new Date(it.scannedAt)) + '</span>' : it.manual ? '<button class="btn" data-tick="' + i + '">Confirm</button>' : '<span class="mark">Show the printed side</span>') + '</li>').join('');
   document.querySelectorAll('[data-tick]').forEach(b => b.onclick = () => { session.items[+b.dataset.tick].scannedAt = Date.now(); afterScan(); });
   const all = session.items.every(i => i.scannedAt);
   $('#camdone').disabled = !all;
-  $('#camhint').textContent = all ? 'All confirmed. Take them now on camera, then end the session.' : 'Hold each box or strip inside the dashed frame, name facing the camera. Tilt foil to avoid glare. Recording has started.';
+  $('#camhint').textContent = all ? 'All confirmed. Take them now on camera, then end the session.' : 'Hold each strip or box still for a moment with the PRINTED side facing the camera, in good light. Recording has started.';
 }
 function afterScan() { drawChecklist(); }
 async function startSession(dose) {
@@ -831,7 +814,7 @@ async function startSession(dose) {
     const item = session.items.find(i => i.key === key);
     if (!item) {
       // a look-alike guess must be clearly stronger before it is reported as the wrong medication
-      if (how === 'look' && (score < (cfg.lookMin || 0.8) + 0.05 || streak < 3)) return;
+      if (how === 'look' && (score < lookFloor() + 0.05 || streak < 3)) return;
       const label = medName(key);
       if (!session.wrong.includes(label)) session.wrong.push(label);
       return flash('bad', label + ' is NOT part of this dose');
@@ -839,7 +822,7 @@ async function startSession(dose) {
     if (item.scannedAt) return;
     item.scannedAt = Date.now(); item.how = how; item.score = score; flash('ok', item.name + ' confirmed'); afterScan();
   };
-  startScanning(key => onSeen(key, 'name'), null, () => session ? textPause(session.items.filter(i => !i.scannedAt).map(i => i.key)) : 80);
+  startScanning(key => onSeen(key, 'name'), text => { if (session) $('#readout').textContent = session.items.every(i => i.scannedAt) ? '' : 'Reading: ' + (normText(text).slice(0, 120) || '(no print seen yet)'); }, () => session ? textPause(session.items.filter(i => !i.scannedAt).map(i => i.key)) : 80);
   if ((await loadExamples()).length) $('#lookout').textContent = 'Getting ready to recognise…';
   startLooking((key, score, streak) => onSeen(key, 'look', score, streak),
     (r, ok) => { if (session) $('#lookout').textContent = session.items.every(i => i.scannedAt) ? '' : lookLabel(r, ok); }, session.stats);
@@ -851,8 +834,8 @@ async function endSession(complete) {
   // a short technical note of how long each step took, for finding slow spots (no pictures, nothing personal)
   try {
     const q = s.stats || {}; delete s.stats;
-    s.diag = { v: 11, be: tf.getBackend(), px: video.videoWidth + 'x' + video.videoHeight, net: netMs, cam: q.cam, ready: q.ready, first: q.first, n: q.n, avg: q.n ? Math.round(q.sum / q.n) : 0, max: q.max,
-      lm: cfg.lookMin || 0.8, ex: Object.fromEntries(s.items.map(i => [i.key, countExamples(i.key)])), none: countExamples(NONE),
+    s.diag = { v: 12, be: tf.getBackend(), px: video.videoWidth + 'x' + video.videoHeight, net: netMs, cam: q.cam, ready: q.ready, first: q.first, n: q.n, avg: q.n ? Math.round(q.sum / q.n) : 0, max: q.max,
+      lm: lookFloor(), ex: Object.fromEntries(s.items.map(i => [i.key, countExamples(i.key)])), none: countExamples(NONE),
       it: s.items.map(i => { const k = (q.keys || {})[i.key] || {}; return [i.key, i.how || '', i.scannedAt ? i.scannedAt - s.startedAt : 0, k.first || 0, k.looks || 0, Math.round((k.peak || 0) * 100), Math.round((k.gap || 0) * 100), Math.round((i.score || 0) * 100)]; }),
       other: Object.entries(q.keys || {}).filter(([k]) => !s.items.some(i => i.key === k)).map(([k, v]) => [k, v.looks, Math.round(v.peak * 100)]) };
   } catch (e) {}

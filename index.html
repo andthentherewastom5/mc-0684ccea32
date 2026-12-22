@@ -641,7 +641,7 @@ async function renderSetup() {
   if (keys.length) html += '<div style="margin-top:12px"><button class="btn" id="testread">Test with the camera</button></div>';
   html += '</div><div class="card"><h2>3. Camera and recordings</h2><label for="camsel">Camera to use</label><select id="camsel"><option value="user">Front (faces you)</option><option value="environment">Back</option></select>' +
     '<label for="keep">Keep recordings for (days)</label><input type="number" id="keep" min="1" max="90" value="' + (cfg.keepDays || 14) + '">' +
-    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 15.</p></div>';
+    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 16.</p></div>';
   const y = Object.assign(syncDefaults(), cfg.sync || {});
   html += '<div class="card"><h2>4. Sync with your other devices</h2><p class="muted">Shares your medication times and dose log between your devices, and lets your PC and reminders know when a dose has been logged. They are kept as private values on your GitHub repository. Recordings and taught looks stay on each device, and so does the access token.</p>' +
     '<label for="syowner">GitHub account</label><input type="text" id="syowner" autocapitalize="off" autocomplete="off" value="' + esc(y.owner) + '">' +
@@ -692,29 +692,18 @@ function closeCamera() {
   stream = null; video.srcObject = null;
   $('#cam').classList.remove('open'); $('#rec').hidden = true; $('#readout').textContent = ''; $('#lookout').textContent = ''; flash('', '');
 }
-/* Spreads the picture's brightness over the full range, so print on a strip that sits in shadow in front of a
-   bright background stands out. */
-function brighten(c, w, h) {
-  const img = c.getImageData(0, 0, w, h), d = img.data, hist = new Uint32Array(256);
-  for (let i = 0; i < d.length; i += 16) hist[(d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8]++;
-  const n = d.length / 16; let lo = 0, hi = 255, acc = 0;
-  for (; lo < 255; lo++) { acc += hist[lo]; if (acc > n * 0.02) break; }
-  acc = 0; for (; hi > 0; hi--) { acc += hist[hi]; if (acc > n * 0.25) break; }   // ignore the brightest quarter: that is the background
-  const k = 255 / Math.max(30, hi - lo), lut = new Uint8ClampedArray(256); for (let v = 0; v < 256; v++) lut[v] = (v - lo) * k;
-  for (let i = 0; i < d.length; i += 4) { d[i] = lut[d[i]]; d[i + 1] = lut[d[i + 1]]; d[i + 2] = lut[d[i + 2]]; }
-  c.putImageData(img, 0, 0);
-}
-/* One read of the camera picture. Every other read looks at the middle of the picture enlarged, which is what
-   makes small print on foil readable. Returns the lines of print it is reasonably sure of. */
+/* One read of the camera picture, in one of three ways taken in turn: the whole picture; the middle enlarged
+   twice; the very middle enlarged three times. The enlarged reads are what make small print on foil readable.
+   Returns the lines of print it is reasonably sure of. */
+const READ_MODES = [[1, 1], [0.6, 2], [0.36, 3]];   // [share of the picture looked at, enlargement]
 async function readFrame(mode, onLine) {
-  const zoom = mode > 0;
-  const vw = video.videoWidth, vh = video.videoHeight; let lines; const each = onLine && (l => l.conf >= 0.6 && onLine(l.text));
-  if (!zoom) lines = await StripReader.read(video, 0, 0, vw, vh, each);
+  const vw = video.videoWidth, vh = video.videoHeight; const each = onLine && (l => l.conf >= 0.6 && onLine(l.text));
+  const [share, k] = READ_MODES[mode % READ_MODES.length]; let lines;
+  if (k === 1) lines = await StripReader.read(video, 0, 0, vw, vh, each);
   else {
-    const sw = vw * 0.6, sh = vh * 0.6, k = Math.min(2, 1600 / sw); scanCanvas.width = Math.round(sw * k); scanCanvas.height = Math.round(sh * k);
-    const c = scanCanvas.getContext('2d', { willReadFrequently: true }); c.imageSmoothingQuality = 'high'; c.drawImage(video, vw * 0.2, vh * 0.2, sw, sh, 0, 0, scanCanvas.width, scanCanvas.height);
-    if (mode === 2) brighten(c, scanCanvas.width, scanCanvas.height);
-    lines = await StripReader.read(scanCanvas, 0, 0, scanCanvas.width, scanCanvas.height, each);
+    const sw = vw * share, sh = vh * share; scanCanvas.width = Math.round(sw * k); scanCanvas.height = Math.round(sh * k);
+    const c = scanCanvas.getContext('2d'); c.imageSmoothingQuality = 'high'; c.drawImage(video, (vw - sw) / 2, (vh - sh) / 2, sw, sh, 0, 0, scanCanvas.width, scanCanvas.height);
+    lines = await StripReader.read(scanCanvas, 0, 0, scanCanvas.width, scanCanvas.height, each, 1536);
   }
   return lines.filter(l => l.conf >= 0.6).map(l => l.text);
 }
@@ -848,7 +837,7 @@ async function endSession(complete) {
   // a short technical note of how long each step took, for finding slow spots (no pictures, nothing personal)
   try {
     const q = s.stats || {}; delete s.stats;
-    s.diag = { v: 15, be: tf.getBackend(), px: video.videoWidth + 'x' + video.videoHeight, net: netMs, cam: q.cam, ready: q.ready, first: q.first, n: q.n, avg: q.n ? Math.round(q.sum / q.n) : 0, max: q.max,
+    s.diag = { v: 16, be: tf.getBackend(), px: video.videoWidth + 'x' + video.videoHeight, net: netMs, cam: q.cam, ready: q.ready, first: q.first, n: q.n, avg: q.n ? Math.round(q.sum / q.n) : 0, max: q.max,
       rd: [q.provider || '', q.reads || 0, q.reads ? Math.round(q.readMs / q.reads) : 0], sn: Object.entries(q.seen || {}).sort((a, b) => b[1] - a[1]).slice(0, 30).map(e => e[0] + ' ' + e[1]).join(', '), ex: Object.fromEntries(s.items.map(i => [i.key, countExamples(i.key)])), none: countExamples(NONE),
       it: s.items.map(i => { const k = (q.keys || {})[i.key] || {}; return [i.key, i.how || '', i.scannedAt ? i.scannedAt - s.startedAt : 0, k.first || 0, k.looks || 0, Math.round((k.peak || 0) * 100), Math.round((k.gap || 0) * 100), Math.round((i.score || 0) * 100)]; }),
       other: Object.entries(q.keys || {}).filter(([k]) => !s.items.some(i => i.key === k)).map(([k, v]) => [k, v.looks, Math.round(v.peak * 100)]) };

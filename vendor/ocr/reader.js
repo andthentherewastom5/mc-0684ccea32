@@ -11,6 +11,7 @@
   const MAX_LINES = 40;      // lines considered per picture (largest first)
   const BUDGET_MS = 260;     // time spent reading lines per picture; lines not reached are read first next time
   const WIDTHS = [64, 96, 128, 176, 240, 320, 432, 576];   // line pictures are padded to one of these widths
+  const TH = 0.22;           // how sure the finder must be that a spot is print (lower finds fainter print)
   const REC_H = 48;          // height the reading model expects
   let ready = null, det = null, rec = null, dict = null;
   const stats = { det: 0, rec: 0, lines: 0, runs: 0, total: 0, provider: 'wasm' };
@@ -32,7 +33,7 @@
       dict = [''].concat(txt.replace(/\r/g, '').split('\n').filter((l, i, a) => i < a.length - 1 || l.length)); dict.push(' ');
       // on the graphics card each picture size is slow the first time; run the usual sizes once now, out of sight
       if (stats.provider === 'webgpu') { try {
-        for (const [h, w] of [[720, 960], [544, 960], [960, 720]]) await det.run({ [det.inputNames[0]]: new ort.Tensor('float32', new Float32Array(3 * h * w), [1, 3, h, w]) });
+        for (const [h, w] of [[720, 960], [544, 960], [960, 720], [1152, 1536], [1024, 1376]]) await det.run({ [det.inputNames[0]]: new ort.Tensor('float32', new Float32Array(3 * h * w), [1, 3, h, w]) });
         for (const w of WIDTHS) await rec.run({ [rec.inputNames[0]]: new ort.Tensor('float32', new Float32Array(3 * REC_H * w), [1, 3, REC_H, w]) });
       } catch (e) {} }
     })();
@@ -51,17 +52,17 @@
   function boxes(prob, w, h) {
     const lab = new Int32Array(w * h), found = [], stack = [];
     for (let s = 0; s < w * h; s++) {
-      if (prob[s] < 0.3 || lab[s]) continue;
+      if (prob[s] < TH || lab[s]) continue;
       let n = 0, sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, sp = 0; const pts = [];
       stack.push(s); lab[s] = 1;
       while (stack.length) {
         const p = stack.pop(), x = p % w, y = (p / w) | 0; n++; sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y; sp += prob[p]; pts.push(p);
-        if (x > 0 && !lab[p - 1] && prob[p - 1] >= 0.3) { lab[p - 1] = 1; stack.push(p - 1); }
-        if (x < w - 1 && !lab[p + 1] && prob[p + 1] >= 0.3) { lab[p + 1] = 1; stack.push(p + 1); }
-        if (y > 0 && !lab[p - w] && prob[p - w] >= 0.3) { lab[p - w] = 1; stack.push(p - w); }
-        if (y < h - 1 && !lab[p + w] && prob[p + w] >= 0.3) { lab[p + w] = 1; stack.push(p + w); }
+        if (x > 0 && !lab[p - 1] && prob[p - 1] >= TH) { lab[p - 1] = 1; stack.push(p - 1); }
+        if (x < w - 1 && !lab[p + 1] && prob[p + 1] >= TH) { lab[p + 1] = 1; stack.push(p + 1); }
+        if (y > 0 && !lab[p - w] && prob[p - w] >= TH) { lab[p - w] = 1; stack.push(p - w); }
+        if (y < h - 1 && !lab[p + w] && prob[p + w] >= TH) { lab[p + w] = 1; stack.push(p + w); }
       }
-      if (n < 16 || sp / n < 0.5) continue;
+      if (n < 12 || sp / n < 0.4) continue;
       const mx = sx / n, my = sy / n, a = sxx / n - mx * mx, c = syy / n - my * my, b = sxy / n - mx * my;
       const ang = 0.5 * Math.atan2(2 * b, a - c), ca = Math.cos(ang), sa = Math.sin(ang);
       let u0 = 1e9, u1 = -1e9, v0 = 1e9, v1 = -1e9;
@@ -103,11 +104,11 @@
   }
 
   /* Reads the print inside the given part of a video frame, image or canvas. */
-  async function read(source, sx, sy, sw, sh, onLine) {
+  async function read(source, sx, sy, sw, sh, onLine, detSide) {
     await load(); const t0 = performance.now(); stats.runs = 0;
     work.width = Math.round(sw); work.height = Math.round(sh);
     work.getContext('2d', { willReadFrequently: true }).drawImage(source, sx, sy, sw, sh, 0, 0, work.width, work.height);
-    const k = Math.min(1, DET_SIDE / Math.max(sw, sh)), dw = Math.max(32, Math.round(sw * k / 32) * 32), dh = Math.max(32, Math.round(sh * k / 32) * 32);
+    const k = Math.min(1, (detSide || DET_SIDE) / Math.max(sw, sh)), dw = Math.max(32, Math.round(sw * k / 32) * 32), dh = Math.max(32, Math.round(sh * k / 32) * 32);
     small.width = dw; small.height = dh; const sctx = small.getContext('2d', { willReadFrequently: true });
     sctx.imageSmoothingQuality = 'high'; sctx.drawImage(work, 0, 0, dw, dh);
     const out = (await det.run({ [det.inputNames[0]]: new ort.Tensor('float32', planes(sctx, dw, dh, [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]), [1, 3, dh, dw]) }))[det.outputNames[0]];

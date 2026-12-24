@@ -642,7 +642,7 @@ async function renderSetup() {
   if (keys.length) html += '<div style="margin-top:12px"><button class="btn" id="testread">Test with the camera</button></div>';
   html += '</div><div class="card"><h2>3. Camera and recordings</h2><label for="camsel">Camera to use</label><select id="camsel"><option value="user">Front (faces you)</option><option value="environment">Back</option></select>' +
     '<label for="keep">Keep recordings for (days)</label><input type="number" id="keep" min="1" max="90" value="' + (cfg.keepDays || 14) + '">' +
-    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 18.</p></div>';
+    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 19.</p></div>';
   const y = Object.assign(syncDefaults(), cfg.sync || {});
   html += '<div class="card"><h2>4. Sync with your other devices</h2><p class="muted">Shares your medication times and dose log between your devices, and lets your PC and reminders know when a dose has been logged. They are kept as private values on your GitHub repository. Recordings and taught looks stay on each device, and so does the access token.</p>' +
     '<label for="syowner">GitHub account</label><input type="text" id="syowner" autocapitalize="off" autocomplete="off" value="' + esc(y.owner) + '">' +
@@ -707,17 +707,21 @@ function matchSpoken(said, keys) {
   }));
 }
 let listener = null, listening = 0;
-function startListening(onHeard, onSaid) {
-  if (!voiceOn()) return; const run = ++listening; let blocked = false;
+function startListening(onHeard, onSaid, onFail) {
+  if (!voiceOn()) return; const run = ++listening; let dead = false, quick = 0, heard = false;
+  const fail = why => { if (dead) return; dead = true; if (run === listening && onFail) onFail(why); };
   const begin = () => {
-    if (run !== listening || blocked) return;
+    if (run !== listening || dead) return;
     const r = listener = new (Speech())(); r.continuous = true; r.interimResults = true; r.maxAlternatives = 5; r.lang = cfg.voiceLang || navigator.language || 'en-GB';
-    r.onresult = e => { if (run !== listening) return; let last = '';
+    const started = Date.now(); let err = '';
+    r.onresult = e => { if (run !== listening) return; heard = true; quick = 0; let last = '';
       for (let i = e.resultIndex; i < e.results.length; i++) { last = e.results[i][0].transcript; for (let a = 0; a < e.results[i].length; a++) onHeard(e.results[i][a].transcript); }
       if (onSaid) onSaid(last.trim()); };
-    r.onerror = e => { if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { blocked = true; if (onSaid) onSaid(null); } };
-    r.onend = () => setTimeout(begin, 250);   // it stops by itself after a pause; keep it going for the whole session
-    try { r.start(); } catch (e) {}
+    r.onerror = e => { err = e.error || 'error'; if (err === 'not-allowed' || err === 'service-not-allowed' || err === 'audio-capture' || err === 'language-not-supported') fail(err); };
+    // it stops by itself after a pause, so it is started again for the whole session; but if it keeps stopping
+    // straight away without ever hearing anything, this browser cannot listen here, and trying again would only stall the page
+    r.onend = () => { if (run !== listening || dead) return; if (Date.now() - started < 1500 && err !== 'no-speech') { if (++quick >= 4) return fail(err || 'stops at once'); } else quick = 0; setTimeout(begin, quick ? 600 * quick : 250); };
+    try { r.start(); } catch (e) { if (++quick >= 4) return fail('cannot start'); setTimeout(begin, 600 * quick); }
   };
   begin();
 }
@@ -833,11 +837,11 @@ async function teachLook(key, name) {
 let session = null, recorder = null, chunks = [], recTimer = null;
 function drawChecklist() {
   $('#checklist').innerHTML = session.items.map((it, i) => '<li class="' + (it.scannedAt ? 'done' : '') + '"><span>' + it.qty + ' × ' + esc(it.name) + '</span>' +
-    (it.scannedAt ? '<span class="mark">✓ ' + hm(new Date(it.scannedAt)) + '</span>' : it.manual ? '<button class="btn" data-tick="' + i + '">Confirm</button>' : '<span class="mark">' + (voiceOn() ? 'Say its name or show the print' : 'Show the printed side') + '</span>') + '</li>').join('');
+    (it.scannedAt ? '<span class="mark">✓ ' + hm(new Date(it.scannedAt)) + '</span>' : it.manual ? '<button class="btn" data-tick="' + i + '">Confirm</button>' : '<span class="mark">' + (voiceOn() && !(session && session.voiceOff) ? 'Say its name or show the print' : 'Show the printed side') + '</span>') + '</li>').join('');
   document.querySelectorAll('[data-tick]').forEach(b => b.onclick = () => { session.items[+b.dataset.tick].scannedAt = Date.now(); afterScan(); });
   const all = session.items.every(i => i.scannedAt);
   $('#camdone').disabled = !all;
-  $('#camhint').textContent = all ? 'All confirmed. Take them now on camera, then end the session.' : (voiceOn() ? 'Hold each one up and SAY ITS NAME out loud. Showing the printed side to the camera works too. ' : 'Hold each strip or box still for a moment with the PRINTED side facing the camera, in good light. ') + (session.sound ? 'Recording has started, with sound.' : 'Recording has started (no sound: the microphone is not available).');
+  $('#camhint').textContent = all ? 'All confirmed. Take them now on camera, then end the session.' : (voiceOn() && !session.voiceOff ? 'Hold each one up and SAY ITS NAME out loud. Showing the printed side to the camera works too. ' : 'Hold each strip or box still for a moment with the PRINTED side facing the camera, in good light. ') + (session.sound ? 'Recording has started, with sound.' : 'Recording has started (no sound: the microphone is not available).');
 }
 function afterScan() { drawChecklist(); }
 async function startSession(dose) {
@@ -880,7 +884,9 @@ async function startSession(dose) {
   startScanning(key => onSeen(key, 'name'), text => { if (session) $('#readout').textContent = session.items.every(i => i.scannedAt) ? '' : 'Reading: ' + (normText(text).slice(0, 120) || '(no print seen yet)'); }, () => 10, session.stats);
   startListening(said => { if (!session) return; for (const key of matchSpoken(said, session.items.filter(i => !i.scannedAt && !i.manual).map(i => i.key))) onSeen(key, 'voice'); },
     said => { if (!session) return; if (said) session.stats.said = (session.stats.said || []).concat([said]).slice(-12);
-      $('#lookout').textContent = said === null ? 'The microphone is blocked for this page, so spoken names cannot be heard.' : said ? 'Heard: ' + said.slice(-100) : ''; });
+      $('#lookout').textContent = said ? 'Heard: ' + said.slice(-100) : ''; },
+    why => { if (!session) return; session.stats.voiceErr = why; session.voiceOff = true; drawChecklist();
+      $('#lookout').textContent = 'Spoken names cannot be heard here (' + why + '). Show the printed side to the camera instead.'; });
 }
 async function endSession(complete) {
   if (!session) return;
@@ -889,20 +895,25 @@ async function endSession(complete) {
   // a short technical note of how long each step took, for finding slow spots (no pictures, nothing personal)
   try {
     const q = s.stats || {}; delete s.stats;
-    s.diag = { v: 18, be: tf.getBackend(), px: video.videoWidth + 'x' + video.videoHeight, net: netMs, cam: q.cam, ready: q.ready, first: q.first, n: q.n, avg: q.n ? Math.round(q.sum / q.n) : 0, max: q.max,
-      rd: [q.provider || '', q.reads || 0, q.reads ? Math.round(q.readMs / q.reads) : 0], snd: s.sound ? 1 : 0, vo: (q.said || []).map(normText).join(' | ').slice(0, 300), sn: Object.entries(q.seen || {}).sort((a, b) => b[1] - a[1]).slice(0, 30).map(e => e[0] + ' ' + e[1]).join(', '), ex: Object.fromEntries(s.items.map(i => [i.key, countExamples(i.key)])), none: countExamples(NONE),
+    s.diag = { v: 19, be: tf.getBackend(), px: video.videoWidth + 'x' + video.videoHeight, net: netMs, cam: q.cam, ready: q.ready, first: q.first, n: q.n, avg: q.n ? Math.round(q.sum / q.n) : 0, max: q.max,
+      rd: [q.provider || '', q.reads || 0, q.reads ? Math.round(q.readMs / q.reads) : 0], snd: s.sound ? 1 : 0, ve: q.voiceErr || '', ua: /iPhone|iPad/.test(navigator.userAgent) ? (navigator.standalone ? 'ios-app' : 'ios') : '', vo: (q.said || []).map(normText).join(' | ').slice(0, 300), sn: Object.entries(q.seen || {}).sort((a, b) => b[1] - a[1]).slice(0, 30).map(e => e[0] + ' ' + e[1]).join(', '), ex: Object.fromEntries(s.items.map(i => [i.key, countExamples(i.key)])), none: countExamples(NONE),
       it: s.items.map(i => { const k = (q.keys || {})[i.key] || {}; return [i.key, i.how || '', i.scannedAt ? i.scannedAt - s.startedAt : 0, k.first || 0, k.looks || 0, Math.round((k.peak || 0) * 100), Math.round((k.gap || 0) * 100), Math.round((i.score || 0) * 100)]; }),
       other: Object.entries(q.keys || {}).filter(([k]) => !s.items.some(i => i.key === k)).map(([k, v]) => [k, v.looks, Math.round(v.peak * 100)]) };
   } catch (e) {}
-  let blob = null;
+  stopListening(); delete s.voiceOff;
+  // ending must never hang: if the recorder does not answer within a few seconds, what it has saved so far is used
+  let blob = null; const made = () => chunks.length ? new Blob(chunks, { type: (recorder && recorder.mimeType) || 'video/mp4' }) : null;
   if (recorder && recorder.state !== 'inactive') {
-    blob = await new Promise(res => { recorder.onstop = () => res(new Blob(chunks, { type: recorder.mimeType || 'video/mp4' })); recorder.stop(); });
-  }
+    $('#camhint').textContent = 'Saving…';
+    blob = await new Promise(res => { const t = setTimeout(() => res(made()), 4000); recorder.onstop = () => { clearTimeout(t); res(made()); }; recorder.onerror = () => { clearTimeout(t); res(made()); };
+      try { recorder.stop(); } catch (e) { clearTimeout(t); res(made()); } });
+  } else blob = made();
   closeCamera();
   if (complete && blob && blob.size) {
     try { await putClip({ id: s.id, mime: blob.type, data: await blob.arrayBuffer() }); s.hasClip = true; } catch (e) { s.hasClip = false; }
   }
-  s.mod = Date.now(); await putSession(s); syncSoon();
+  s.mod = Date.now(); try { await putSession(s); } catch (e) { alert('This session could not be saved on this device.'); }
+  syncSoon();
   view = complete ? 'log' : 'today'; render();
 }
 

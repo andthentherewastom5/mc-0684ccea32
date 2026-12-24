@@ -152,7 +152,7 @@
 
 <script src="vendor/tf/tf.min.js"></script>
 <script src="vendor/ocr/ort22.webgpu.min.js"></script>
-<script src="vendor/ocr/reader.js"></script>
+<script src="vendor/ocr/reader.js?v=21"></script>
 <script>
 'use strict';
 /* ---------- helpers ---------- */
@@ -642,7 +642,7 @@ async function renderSetup() {
   if (keys.length) html += '<div style="margin-top:12px"><button class="btn" id="testread">Test with the camera</button></div>';
   html += '</div><div class="card"><h2>3. Camera and recordings</h2><label for="camsel">Camera to use</label><select id="camsel"><option value="user">Front (faces you)</option><option value="environment">Back</option></select>' +
     '<label for="keep">Keep recordings for (days)</label><input type="number" id="keep" min="1" max="90" value="' + (cfg.keepDays || 14) + '">' +
-    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 20.</p></div>';
+    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version ' + APP_VERSION + '.</p></div>';
   const y = Object.assign(syncDefaults(), cfg.sync || {});
   html += '<div class="card"><h2>4. Sync with your other devices</h2><p class="muted">Shares your medication times and dose log between your devices, and lets your PC and reminders know when a dose has been logged. They are kept as private values on your GitHub repository. Recordings and taught looks stay on each device, and so does the access token.</p>' +
     '<label for="syowner">GitHub account</label><input type="text" id="syowner" autocapitalize="off" autocomplete="off" value="' + esc(y.owner) + '">' +
@@ -904,7 +904,7 @@ async function endSession(complete) {
   // a short technical note of how long each step took, for finding slow spots (no pictures, nothing personal)
   try {
     const q = s.stats || {}; delete s.stats;
-    s.diag = { v: 20, be: tf.getBackend(), px: video.videoWidth + 'x' + video.videoHeight, net: netMs, cam: q.cam, ready: q.ready, first: q.first, n: q.n, avg: q.n ? Math.round(q.sum / q.n) : 0, max: q.max,
+    s.diag = { v: APP_VERSION, be: tf.getBackend(), px: video.videoWidth + 'x' + video.videoHeight, net: netMs, cam: q.cam, ready: q.ready, first: q.first, n: q.n, avg: q.n ? Math.round(q.sum / q.n) : 0, max: q.max,
       rd: [q.provider || '', q.reads || 0, q.reads ? Math.round(q.readMs / q.reads) : 0], snd: s.sound ? 1 : 0, ve: q.voiceErr || '', ua: /iPhone|iPad/.test(navigator.userAgent) ? (navigator.standalone ? 'ios-app' : 'ios') : '', vo: (q.said || []).map(normText).join(' | ').slice(0, 300), sn: Object.entries(q.seen || {}).sort((a, b) => b[1] - a[1]).slice(0, 30).map(e => e[0] + ' ' + e[1]).join(', '), ex: Object.fromEntries(s.items.map(i => [i.key, countExamples(i.key)])), none: countExamples(NONE),
       it: s.items.map(i => { const k = (q.keys || {})[i.key] || {}; return [i.key, i.how || '', i.scannedAt ? i.scannedAt - s.startedAt : 0, k.first || 0, k.looks || 0, Math.round((k.peak || 0) * 100), Math.round((k.gap || 0) * 100), Math.round((i.score || 0) * 100)]; }),
       other: Object.entries(q.keys || {}).filter(([k]) => !s.items.some(i => i.key === k)).map(([k, v]) => [k, v.looks, Math.round(v.peak * 100)]) };
@@ -925,6 +925,24 @@ async function endSession(complete) {
   syncSoon();
   view = complete ? 'log' : 'today'; render();
 }
+
+/* ---------- keeping up to date ---------- */
+/* Phones hold on to an old copy of the page. The app asks the site which version is current, and loads it when
+   that is newer than the one running (never in the middle of a session). */
+const APP_VERSION = 21;
+async function checkUpdate() {
+  if (session || $('#cam').classList.contains('open')) return;
+  try {
+    const txt = await (await fetch('index.html?fresh=' + Date.now(), { cache: 'no-store' })).text();
+    const n = +(txt.match(/const APP_VERSION = (\d+);/) || [])[1];
+    if (!(n > APP_VERSION) || sessionStorage.getItem('mc-tried') === String(n)) return;
+    sessionStorage.setItem('mc-tried', String(n));   // one try per version, so a stubborn copy cannot cause a reload loop
+    if (session || $('#cam').classList.contains('open')) return;
+    location.replace(location.pathname + '?v=' + n);
+  } catch (e) {}
+}
+setTimeout(checkUpdate, 2500); setInterval(checkUpdate, 10 * 60000);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkUpdate(); });
 
 /* ---------- start ---------- */
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});

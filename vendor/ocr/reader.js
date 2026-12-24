@@ -33,7 +33,7 @@
       dict = [''].concat(txt.replace(/\r/g, '').split('\n').filter((l, i, a) => i < a.length - 1 || l.length)); dict.push(' ');
       // on the graphics card each picture size is slow the first time; run the usual sizes once now, out of sight
       if (stats.provider === 'webgpu') { try {
-        for (const [h, w] of [[720, 960], [544, 960], [960, 720], [1152, 1536], [1024, 1376]]) await det.run({ [det.inputNames[0]]: new ort.Tensor('float32', new Float32Array(3 * h * w), [1, 3, h, w]) });
+        for (const [h, w] of [[704, 960], [736, 960], [544, 960], [960, 544], [1152, 1536], [1024, 1376], [1056, 1376]]) try { await det.run({ [det.inputNames[0]]: new ort.Tensor('float32', new Float32Array(3 * h * w), [1, 3, h, w]) }); } catch (e) {}
         for (const w of WIDTHS) await rec.run({ [rec.inputNames[0]]: new ort.Tensor('float32', new Float32Array(3 * REC_H * w), [1, 3, REC_H, w]) });
       } catch (e) {} }
     })();

@@ -628,7 +628,8 @@ async function renderSetup() {
   let html = '<div class="card"><h2>1. Medication times</h2><p class="muted">One time per block, then one medication per line with its quantity.</p>' +
     '<textarea id="sched" placeholder="' + esc(EXAMPLE) + '">' + esc(cfg.scheduleText) + '</textarea>' +
     '<p id="schederr" class="muted" style="color:var(--bad)"></p><button class="btn primary" id="savesched">Save times</button></div>';
-  html += '<div class="card"><h2>2. What to look for on the packaging</h2><p class="muted">A medication is confirmed when the app reads one of these names printed on its strip or box. List every name that appears on the print, separated by commas: the brand name, the drug name, and any new brand your pharmacy gives you. For anything with no readable print, tick "confirm by tapping instead".</p>';
+  html += '<div class="card"><h2>2. What to look for on the packaging</h2><p class="muted">A medication is confirmed when the app reads one of these names printed on its strip or box. List every name that appears on the print, separated by commas: the brand name, the drug name, and any new brand your pharmacy gives you. For anything with no readable print, tick "confirm by tapping instead".</p>' +
+    (Speech() ? '<label style="font-weight:400"><input type="checkbox" id="voiceon"' + (cfg.voice !== false ? ' checked' : '') + '> Also confirm a medication when I say its name out loud (the session shows what it heard; if it keeps hearing a name as something else, add that spelling to the list)</label>' : '<p class="muted">This browser cannot listen for spoken names.</p>');
   const keys = Object.keys(names);
   if (!keys.length) html += '<p class="muted">Save your medication times first.</p>';
   for (const k of keys) {
@@ -641,7 +642,7 @@ async function renderSetup() {
   if (keys.length) html += '<div style="margin-top:12px"><button class="btn" id="testread">Test with the camera</button></div>';
   html += '</div><div class="card"><h2>3. Camera and recordings</h2><label for="camsel">Camera to use</label><select id="camsel"><option value="user">Front (faces you)</option><option value="environment">Back</option></select>' +
     '<label for="keep">Keep recordings for (days)</label><input type="number" id="keep" min="1" max="90" value="' + (cfg.keepDays || 14) + '">' +
-    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 16.</p></div>';
+    '<p class="muted" style="margin-top:10px">Everything stays on this device: the schedule, the log and the recordings. Version 17.</p></div>';
   const y = Object.assign(syncDefaults(), cfg.sync || {});
   html += '<div class="card"><h2>4. Sync with your other devices</h2><p class="muted">Shares your medication times and dose log between your devices, and lets your PC and reminders know when a dose has been logged. They are kept as private values on your GitHub repository. Recordings and taught looks stay on each device, and so does the access token.</p>' +
     '<label for="syowner">GitHub account</label><input type="text" id="syowner" autocapitalize="off" autocomplete="off" value="' + esc(y.owner) + '">' +
@@ -672,11 +673,56 @@ async function renderSetup() {
   const tr = $('#testread'); if (tr) tr.onclick = testRecognition;
   document.querySelectorAll('[data-teach]').forEach(b => b.onclick = () => teachLook(b.dataset.teach, b.dataset.teach === NONE ? 'nothing' : names[b.dataset.teach]));
   document.querySelectorAll('[data-forget]').forEach(b => b.onclick = async () => { await clearExamples(b.dataset.forget); renderSetup(); });
+  if ($('#voiceon')) $('#voiceon').onchange = e => { cfg.voice = e.target.checked; saveCfg(); };
   document.querySelectorAll('[data-manual]').forEach(b => b.onchange = () => { (cfg.meds[b.dataset.manual] = cfg.meds[b.dataset.manual] || {}).manual = b.checked; touchCfg(); syncSoon(); renderSetup(); });
 }
 
 /* ---------- camera ---------- */
 const video = $('#video'); const scanCanvas = document.createElement('canvas');
+/* ---------- saying the name aloud ---------- */
+/* The browser's own speech recognition listens during a session. A medication of this dose is confirmed when one
+   of its names is heard. Speech is rarely spelled the way a medicine is, so a near miss counts: the name may sit
+   anywhere in what was heard, with up to about a third of its letters different. */
+const Speech = () => window.SpeechRecognition || window.webkitSpeechRecognition;
+const voiceOn = () => !!Speech() && cfg.voice !== false;
+function heardDist(word, text) {
+  // fewest letter changes between the name and what was heard, starting at any place where its first letter was heard
+  let best = 99;
+  for (let at = text.indexOf(word[0]); at >= 0; at = text.indexOf(word[0], at + 1)) {
+    const t = text.slice(at, at + word.length + 3); let prev = Array.from({ length: t.length + 1 }, (_, j) => j);
+    for (let i = 1; i <= word.length; i++) {
+      const cur = [i];
+      for (let j = 1; j <= t.length; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (word[i - 1] === t[j - 1] ? 0 : 1));
+      prev = cur;
+    }
+    best = Math.min(best, ...prev.slice(1));
+  }
+  return best;
+}
+function matchSpoken(said, keys) {
+  const t = normText(said).replace(/ /g, ''); if (t.length < 3) return [];
+  return keys.filter(k => [...new Set(wordsFor(k).concat([normText(medName(k))]))].some(ph => {
+    const w = ph.replace(/ /g, ''), tol = w.length >= 9 ? 3 : w.length >= 8 ? 2 : w.length >= 4 ? 1 : 0;
+    return w.length >= 3 && heardDist(w, t) <= tol;
+  }));
+}
+let listener = null, listening = 0;
+function startListening(onHeard, onSaid) {
+  if (!voiceOn()) return; const run = ++listening; let blocked = false;
+  const begin = () => {
+    if (run !== listening || blocked) return;
+    const r = listener = new (Speech())(); r.continuous = true; r.interimResults = true; r.maxAlternatives = 5; r.lang = cfg.voiceLang || navigator.language || 'en-GB';
+    r.onresult = e => { if (run !== listening) return; let last = '';
+      for (let i = e.resultIndex; i < e.results.length; i++) { last = e.results[i][0].transcript; for (let a = 0; a < e.results[i].length; a++) onHeard(e.results[i][a].transcript); }
+      if (onSaid) onSaid(last.trim()); };
+    r.onerror = e => { if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { blocked = true; if (onSaid) onSaid(null); } };
+    r.onend = () => setTimeout(begin, 250);   // it stops by itself after a pause; keep it going for the whole session
+    try { r.start(); } catch (e) {}
+  };
+  begin();
+}
+function stopListening() { listening++; if (listener) { try { listener.onend = null; listener.abort(); } catch (e) {} listener = null; } }
+
 let stream = null, scanning = 0, flashTimer = null;
 video.addEventListener('loadedmetadata', () => { if (video.videoWidth) video.parentElement.style.aspectRatio = video.videoWidth + ' / ' + video.videoHeight; });
 async function openCamera() {
@@ -687,7 +733,7 @@ async function openCamera() {
   $('#cam').classList.add('open');
 }
 function closeCamera() {
-  scanning++; looking++;
+  scanning++; looking++; stopListening();
   if (stream) stream.getTracks().forEach(t => t.stop());
   stream = null; video.srcObject = null;
   $('#cam').classList.remove('open'); $('#rec').hidden = true; $('#readout').textContent = ''; $('#lookout').textContent = ''; flash('', '');
@@ -784,11 +830,11 @@ async function teachLook(key, name) {
 let session = null, recorder = null, chunks = [], recTimer = null;
 function drawChecklist() {
   $('#checklist').innerHTML = session.items.map((it, i) => '<li class="' + (it.scannedAt ? 'done' : '') + '"><span>' + it.qty + ' × ' + esc(it.name) + '</span>' +
-    (it.scannedAt ? '<span class="mark">✓ ' + hm(new Date(it.scannedAt)) + '</span>' : it.manual ? '<button class="btn" data-tick="' + i + '">Confirm</button>' : '<span class="mark">Show the printed side</span>') + '</li>').join('');
+    (it.scannedAt ? '<span class="mark">✓ ' + hm(new Date(it.scannedAt)) + '</span>' : it.manual ? '<button class="btn" data-tick="' + i + '">Confirm</button>' : '<span class="mark">' + (voiceOn() ? 'Say its name or show the print' : 'Show the printed side') + '</span>') + '</li>').join('');
   document.querySelectorAll('[data-tick]').forEach(b => b.onclick = () => { session.items[+b.dataset.tick].scannedAt = Date.now(); afterScan(); });
   const all = session.items.every(i => i.scannedAt);
   $('#camdone').disabled = !all;
-  $('#camhint').textContent = all ? 'All confirmed. Take them now on camera, then end the session.' : 'Hold each strip or box still for a moment with the PRINTED side facing the camera, in good light. Recording has started.';
+  $('#camhint').textContent = all ? 'All confirmed. Take them now on camera, then end the session.' : (voiceOn() ? 'Hold each one up and SAY ITS NAME out loud. Showing the printed side to the camera works too. ' : 'Hold each strip or box still for a moment with the PRINTED side facing the camera, in good light. ') + 'Recording has started.';
 }
 function afterScan() { drawChecklist(); }
 async function startSession(dose) {
@@ -829,6 +875,9 @@ async function startSession(dose) {
     item.scannedAt = Date.now(); item.how = how; item.score = score; flash('ok', item.name + ' confirmed'); afterScan();
   };
   startScanning(key => onSeen(key, 'name'), text => { if (session) $('#readout').textContent = session.items.every(i => i.scannedAt) ? '' : 'Reading: ' + (normText(text).slice(0, 120) || '(no print seen yet)'); }, () => 10, session.stats);
+  startListening(said => { if (!session) return; for (const key of matchSpoken(said, session.items.filter(i => !i.scannedAt && !i.manual).map(i => i.key))) onSeen(key, 'voice'); },
+    said => { if (!session) return; if (said) session.stats.said = (session.stats.said || []).concat([said]).slice(-12);
+      $('#lookout').textContent = said === null ? 'The microphone is blocked for this page, so spoken names cannot be heard.' : said ? 'Heard: ' + said.slice(-100) : ''; });
 }
 async function endSession(complete) {
   if (!session) return;
@@ -837,8 +886,8 @@ async function endSession(complete) {
   // a short technical note of how long each step took, for finding slow spots (no pictures, nothing personal)
   try {
     const q = s.stats || {}; delete s.stats;
-    s.diag = { v: 16, be: tf.getBackend(), px: video.videoWidth + 'x' + video.videoHeight, net: netMs, cam: q.cam, ready: q.ready, first: q.first, n: q.n, avg: q.n ? Math.round(q.sum / q.n) : 0, max: q.max,
-      rd: [q.provider || '', q.reads || 0, q.reads ? Math.round(q.readMs / q.reads) : 0], sn: Object.entries(q.seen || {}).sort((a, b) => b[1] - a[1]).slice(0, 30).map(e => e[0] + ' ' + e[1]).join(', '), ex: Object.fromEntries(s.items.map(i => [i.key, countExamples(i.key)])), none: countExamples(NONE),
+    s.diag = { v: 17, be: tf.getBackend(), px: video.videoWidth + 'x' + video.videoHeight, net: netMs, cam: q.cam, ready: q.ready, first: q.first, n: q.n, avg: q.n ? Math.round(q.sum / q.n) : 0, max: q.max,
+      rd: [q.provider || '', q.reads || 0, q.reads ? Math.round(q.readMs / q.reads) : 0], vo: (q.said || []).map(normText).join(' | ').slice(0, 300), sn: Object.entries(q.seen || {}).sort((a, b) => b[1] - a[1]).slice(0, 30).map(e => e[0] + ' ' + e[1]).join(', '), ex: Object.fromEntries(s.items.map(i => [i.key, countExamples(i.key)])), none: countExamples(NONE),
       it: s.items.map(i => { const k = (q.keys || {})[i.key] || {}; return [i.key, i.how || '', i.scannedAt ? i.scannedAt - s.startedAt : 0, k.first || 0, k.looks || 0, Math.round((k.peak || 0) * 100), Math.round((k.gap || 0) * 100), Math.round((i.score || 0) * 100)]; }),
       other: Object.entries(q.keys || {}).filter(([k]) => !s.items.some(i => i.key === k)).map(([k, v]) => [k, v.looks, Math.round(v.peak * 100)]) };
   } catch (e) {}

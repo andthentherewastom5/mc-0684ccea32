@@ -73,8 +73,9 @@
   .dose { position: relative; overflow: hidden; padding-left: 22px; }
   .dose::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 6px; background: var(--idle-bg); }
   .dose.ok::before { background: var(--ok); } .dose.bad::before { background: var(--bad); } .dose.warn::before { background: var(--warn); }
-  .dose-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
-  .dose-time { font-size: 38px; font-weight: 750; letter-spacing: -1px; font-variant-numeric: tabular-nums; line-height: 1.1; }
+  .dose-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+  .dose-name { display: block; font-size: 30px; font-weight: 750; letter-spacing: -.6px; line-height: 1.1; }
+  .dose-time { display: block; font-size: 15px; font-weight: 650; color: var(--muted); font-variant-numeric: tabular-nums; margin-top: 3px; }
   .state { font-weight: 650; font-size: 15px; color: var(--muted); display: flex; align-items: center; gap: 7px; text-align: right; }
   .state i { width: 9px; height: 9px; border-radius: 50%; background: currentColor; flex: none; }
   .state.ok { color: var(--ok); } .state.bad { color: var(--bad); } .state.warn { color: var(--warn); }
@@ -488,6 +489,7 @@ async function mergeData() {
       if (parsed.doses.length) {
         cfg.scheduleText = remote.scheduleText; cfg.doses = parsed.doses; cfg.cfgUpdated = remote.cfgUpdated;
         for (const k in remote.meds || {}) cfg.meds[k] = Object.assign(cfg.meds[k] || {}, { words: remote.meds[k].words, manual: !!remote.meds[k].manual });
+        saveCfg(); await adoptMoves(); local.splice(0, local.length, ...(await allSessions()));
         changed = true;
       }
     }
@@ -555,6 +557,7 @@ const occKey = (dose, occ) => dose.id + '@' + ymd(occ);
 let view = 'today';
 document.querySelectorAll('nav button').forEach(b => b.onclick = () => { view = b.dataset.view; render(); });
 async function render() {
+  try { if (await adoptMoves()) syncSoon(); } catch (e) {}
   document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.dataset.view === view));
   if (view === 'today') return renderToday();
   if (view === 'log') return renderLog();
@@ -566,10 +569,25 @@ const ICO = {
   cross: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M7 7l10 10M17 7L7 17"/></svg>',
   dash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M7 12h10"/></svg>'
 };
-/* A dose just after midnight belongs to the evening before: people think of "tonight's" dose, not tomorrow's.
-   So in anything shown by day, doses before 5am are counted with the previous day. */
-const lateNight = dose => !!dose && dose.h < 5;
-const shownDay = (dose, when) => { const d = new Date(when); if (lateNight(dose)) d.setDate(d.getDate() - 1); return d; };
+/* Doses are called by the part of the day they fall in; the time is added only when two share a name. */
+const partOfDay = h => h < 5 ? 'Night' : h < 12 ? 'Morning' : h < 17 ? 'Afternoon' : 'Evening';
+function doseName(id) {
+  const h = +String(id).slice(0, 2); if (isNaN(h)) return String(id);
+  const name = partOfDay(h);
+  return cfg.doses.filter(d => partOfDay(d.h) === name).length > 1 ? name + ' ' + id : name;
+}
+/* When a dose's time is moved by up to an hour (00:00 to 23:59, say), its past entries move with it, so the
+   history is not left looking like a run of missed doses. */
+async function adoptMoves() {
+  const ids = new Set(cfg.doses.map(d => d.id)), mins = id => +id.slice(0, 2) * 60 + +id.slice(3, 5); let moved = 0;
+  for (const e of await allSessions()) {
+    if (ids.has(e.doseId) || !/^\d\d:\d\d$/.test(e.doseId)) continue;
+    const near = cfg.doses.filter(d => { const gap = Math.abs(mins(d.id) - mins(e.doseId)); return Math.min(gap, 1440 - gap) <= 60; });
+    if (near.length !== 1) continue;
+    e.doseId = near[0].id; e.occKey = occKey(near[0], nearestOcc(near[0], new Date(e.startedAt))); e.mod = Date.now(); await putSession(e); moved++;
+  }
+  return moved;
+}
 const longDay = d => d.toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' });
 const span = mins => mins >= 60 ? Math.floor(mins / 60) + 'h ' + (mins % 60) + 'm' : mins + ' min';
 async function renderToday() {
@@ -594,7 +612,7 @@ async function renderToday() {
     else if (c.mins >= 0) { cls = 'bad'; state = c.mins < 2 ? 'Due now' : 'Overdue by ' + span(c.mins); }
     else if (c.mins > -60) { cls = 'warn'; state = 'Due in ' + span(-c.mins); }
     else { cls = ''; state = -c.mins < 24 * 60 ? 'In ' + span(-c.mins) : niceDate(c.occ); }
-    html += '<div class="card dose ' + cls + '"><div class="dose-head"><span class="dose-time">' + c.dose.id + '</span><span class="state ' + cls + '"><i></i>' + state + '</span></div>' +
+    html += '<div class="card dose ' + cls + '"><div class="dose-head"><span><span class="dose-name">' + doseName(c.dose.id) + '</span><span class="dose-time">' + c.dose.id + '</span></span><span class="state ' + cls + '"><i></i>' + state + '</span></div>' +
       '<ul class="meds">' + c.dose.meds.map(m => '<li><span class="qty">' + m.qty + '</span>' + esc(m.name) + '</li>').join('') + '</ul>' +
       (c.done ? '<button class="link" data-again="' + c.i + '">Record again anyway</button>'
         : '<div class="dose-actions"><button class="btn primary wide" data-start="' + c.i + '">Take it now</button><button class="btn quiet" data-took-dose="' + c.i + '">I already took it</button></div>') + '</div>';
@@ -632,24 +650,23 @@ async function renderLog() {
   for (let back = 6; back >= 0; back--) {
     const day = new Date(now); day.setDate(day.getDate() - back);
     week += '<div><div class="d' + (back ? '' : ' today') + '">' + (back ? day.toLocaleDateString('en-GB', { weekday: 'short' }) : 'Today') + '</div><div class="dots">' +
-      cfg.doses.map(d => { const od = new Date(day); if (lateNight(d)) od.setDate(od.getDate() + 1); const o = occAt(d, od); return '<i class="' + (takenKeys.has(occKey(d, o)) ? 'ok' : o > now ? 'soon' : (o.getTime() < (cfg.createdAt || 0) ? '' : 'bad')) + '" title="' + d.id + '"></i>'; }).join('') + '</div></div>';
+      cfg.doses.map(d => { const o = occAt(d, day); return '<i class="' + (takenKeys.has(occKey(d, o)) ? 'ok' : o > now ? 'soon' : (o.getTime() < (cfg.createdAt || 0) ? '' : 'bad')) + '" title="' + doseName(d.id) + '"></i>'; }).join('') + '</div></div>';
   }
   let html = '<h2 class="daytitle">Dose log</h2><p class="daysub">' + done + ' taken · ' + missed + ' missed</p>' +
-    '<div class="card"><div class="row"><strong>Last 7 days</strong><span class="muted">' + cfg.doses.map(d => d.id).join(' · ') + '</span></div><div class="week">' + week + '</div></div>' +
+    '<div class="card"><div class="row"><strong>Last 7 days</strong><span class="muted">' + cfg.doses.map(d => doseName(d.id)).join(' · ') + '</span></div><div class="week">' + week + '</div></div>' +
     '<div class="row"><button class="btn" id="addentry"' + (cfg.doses.length ? '' : ' disabled') + '>Add a dose by hand</button><button class="btn quiet" id="csv"' + (rows.length ? '' : ' disabled') + '>Export</button></div>';
   if (!rows.length) html += '<p class="muted" style="margin-top:18px">No doses logged yet.</p>';
   let lastDay = '';
   for (const r of rows) {
-    const when = new Date(r.missed ? r.missed.occ : r.s.startedAt), rd = cfg.doses.find(d => d.id === (r.missed ? r.missed.dose : r.s.doseId));
-    const dayName = niceDate(shownDay(rd, r.missed ? when : (rd ? nearestOcc(rd, when) : when)));
+    const when = new Date(r.missed ? r.missed.occ : r.s.startedAt), dayName = niceDate(when);
     if (dayName !== lastDay) { html += '<div class="logday">' + dayName + '</div>'; lastDay = dayName; }
-    if (r.missed) { html += '<div class="entry bad"><span class="ico">' + ICO.cross + '</span><div class="what"><b>' + r.missed.dose + ' dose</b><span>Missed</span></div><div class="acts"><button class="link" data-took="' + esc(r.missed.key) + '">I took it</button><button class="link del" data-dismiss="' + esc(r.missed.key) + '">Remove</button></div></div>'; continue; }
+    if (r.missed) { html += '<div class="entry bad"><span class="ico">' + ICO.cross + '</span><div class="what"><b>' + doseName(r.missed.dose) + ' dose</b><span>Missed · due ' + r.missed.dose + '</span></div><div class="acts"><button class="link" data-took="' + esc(r.missed.key) + '">I took it</button><button class="link del" data-dismiss="' + esc(r.missed.key) + '">Remove</button></div></div>'; continue; }
     const s = r.s, ok = s.status === 'complete';
     const bits = [ok ? 'Taken ' + hm(when) : 'Abandoned ' + hm(when)];
     if (s.byHand) bits.push('added by hand'); else { if (s.endedAt) bits.push(dur(s.endedAt - s.startedAt)); if (s.edited) bits.push('edited'); }
     if (s.wrong && s.wrong.length) bits.push('wrong box shown: ' + esc(s.wrong.join(', ')));
     if (s.clipExpired) bits.push('recording expired'); else if (!s.hasClip && s.remoteClip) bits.push('recording on other device');
-    html += '<div class="entry ' + (ok ? 'ok' : 'warn') + '"><span class="ico">' + (ok ? ICO.tick : ICO.dash) + '</span><div class="what"><b>' + esc(s.doseId) + ' dose</b><span>' + bits.join(' · ') + '</span></div><div class="acts">' +
+    html += '<div class="entry ' + (ok ? 'ok' : 'warn') + '"><span class="ico">' + (ok ? ICO.tick : ICO.dash) + '</span><div class="what"><b>' + esc(doseName(s.doseId)) + ' dose</b><span>' + bits.join(' · ') + '</span></div><div class="acts">' +
       (s.hasClip ? '<button class="link" data-clip="' + s.id + '">Watch</button>' : '') + '<button class="link" data-edit="' + s.id + '">Edit</button><button class="link del" data-del="' + s.id + '">Delete</button></div></div>';
   }
   html += '<p class="muted" style="text-align:center;margin-top:18px">Recordings are kept for ' + (cfg.keepDays || 14) + ' days on this device.</p>';
@@ -673,7 +690,7 @@ function editEntry(entry, preset) {
   const doseIds = cfg.doses.map(d => d.id); if (entry && !doseIds.includes(entry.doseId)) doseIds.push(entry.doseId);
   $('#edittitle').textContent = entry ? 'Edit entry' : 'Add a dose you already took';
   $('#edmore').hidden = !entry; $('#edstartlbl').textContent = entry ? 'Started' : 'When did you take it?';
-  $('#eddose').innerHTML = doseIds.map(id => '<option>' + esc(id) + '</option>').join('');
+  $('#eddose').innerHTML = doseIds.map(id => '<option value="' + esc(id) + '">' + esc(doseName(id) + ' (' + id + ')') + '</option>').join('');
   const start = entry ? new Date(entry.startedAt) : new Date(preset.at || Date.now());
   const end = entry ? new Date(entry.endedAt || entry.startedAt) : new Date(start.getTime() + 60000);
   $('#eddose').value = entry ? entry.doseId : (preset.dose || doseIds[0]);
@@ -759,12 +776,12 @@ async function renderSetup() {
   $('#camsel').value = cfg.camera || 'user';
   $('#camsel').onchange = e => { cfg.camera = e.target.value; saveCfg(); };
   $('#keep').onchange = e => { cfg.keepDays = Math.min(90, Math.max(1, +e.target.value || 14)); saveCfg(); };
-  $('#savesched').onclick = () => {
+  $('#savesched').onclick = async () => {
     const text = $('#sched').value; const p = parseSchedule(text);
     if (p.errors.length || !p.doses.length) { $('#schederr').textContent = p.errors[0] || 'Add at least one time with a medication under it.'; return; }
     cfg.scheduleText = text; cfg.doses = p.doses;
     p.doses.forEach(d => d.meds.forEach(m => { if (!cfg.meds[m.key]) cfg.meds[m.key] = { words: m.name, manual: false }; }));
-    touchCfg(); syncSoon(); renderSetup();
+    touchCfg(); await adoptMoves(); syncSoon(); renderSetup();
   };
   document.querySelectorAll('[data-words]').forEach(b => b.onchange = () => { (cfg.meds[b.dataset.words] = cfg.meds[b.dataset.words] || {}).words = b.value.trim(); touchCfg(); syncSoon(); });
   const tr = $('#testread'); if (tr) tr.onclick = testRecognition;
@@ -977,7 +994,7 @@ async function startSession(dose) {
   const now = new Date(); const occ = nearestOcc(dose, now);
   session = { id: String(Date.now()), doseId: dose.id, occKey: occKey(dose, occ), startedAt: Date.now(), endedAt: null, status: 'abandoned', hasClip: false, wrong: [],
     items: dose.meds.map(m => ({ key: m.key, name: m.name, qty: m.qty, scannedAt: null, manual: !!(cfg.meds[m.key] || {}).manual })) };
-  $('#camtitle').textContent = dose.id + ' dose'; $('#camcancel').textContent = 'Cancel'; $('#camdone').textContent = 'Finish'; $('#camcancel').disabled = false; $('#teach').innerHTML = '';
+  $('#camtitle').textContent = doseName(dose.id) + ' dose'; $('#camcancel').textContent = 'Cancel'; $('#camdone').textContent = 'Finish'; $('#camcancel').disabled = false; $('#teach').innerHTML = '';
   $('#camcancel').onclick = () => endSession(false); $('#camdone').onclick = () => endSession(true);
   const tapped = performance.now();
   try { await openCamera(true); } catch (e) { session = null; return alert(e.message || 'Could not open the camera.'); }
@@ -1051,7 +1068,7 @@ async function endSession(complete) {
 /* ---------- keeping up to date ---------- */
 /* Phones hold on to an old copy of the page. The app asks the site which version is current, and loads it when
    that is newer than the one running (never in the middle of a session). */
-const APP_VERSION = 23;
+const APP_VERSION = 24;
 async function checkUpdate() {
   if (session || $('#cam').classList.contains('open')) return;
   try {
@@ -1078,7 +1095,7 @@ window.addEventListener('hashchange', addFromReminder);
 
 /* ---------- start ---------- */
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
-purgeOldClips().catch(() => {}).then(render).then(addFromReminder).then(() => {
+purgeOldClips().catch(() => {}).then(() => adoptMoves().catch(() => {})).then(render).then(addFromReminder).then(() => {
   // warm up in the background so a session starts recognising straight away
   if (cfg.doses.length) setTimeout(() => ocr().catch(() => {}), 1500);
   syncSoon();

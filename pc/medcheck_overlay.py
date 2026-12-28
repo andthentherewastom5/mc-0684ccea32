@@ -60,6 +60,15 @@ def fetch_status():
         return None
 
 
+def part_of_day(dose_id):
+    """'14:00' -> 'afternoon', the same names the app uses."""
+    try:
+        h = int(str(dose_id).split(":")[0])
+    except ValueError:
+        return dose_id
+    return "night" if h < 5 else "morning" if h < 12 else "afternoon" if h < 17 else "evening"
+
+
 def due_doses(status, now, snoozed=None):
     """Doses whose time has passed, within the last 12 hours, that are not logged.
 
@@ -147,7 +156,7 @@ class Overlay:
         win.attributes("-topmost", True)
         box = tk.Frame(win, bg="#14171c")
         box.place(relx=0.5, rely=0.5, anchor="center")
-        tk.Label(box, text=f"Time for your {item[1]} medication", font=("Segoe UI", 34, "bold"), fg="#eef0f3", bg="#14171c").pack(pady=(0, 14))
+        tk.Label(box, text=f"Time for your {part_of_day(item[1])} medication", font=("Segoe UI", 34, "bold"), fg="#eef0f3", bg="#14171c").pack(pady=(0, 14))
         tk.Button(box, text="Log medication now", font=("Segoe UI", 20, "bold"), fg="#ffffff", bg="#1f9d55",
                   activebackground="#27b866", activeforeground="#ffffff", relief="flat", bd=0, cursor="hand2",
                   padx=38, pady=14, command=self.log_now).pack(pady=(12, 14))

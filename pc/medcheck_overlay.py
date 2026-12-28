@@ -156,6 +156,9 @@ class Overlay:
         tk.Button(box, text="Already logged it? Check now", font=("Segoe UI", 11, "underline"), relief="flat", fg="#9aa3b0",
                   bg="#14171c", activebackground="#14171c", activeforeground="#eef0f3", bd=0, cursor="hand2",
                   command=self.check_now).pack()
+        tk.Button(box, text="Took it earlier? Add it by hand", font=("Segoe UI", 11, "underline"), relief="flat", fg="#9aa3b0",
+                  bg="#14171c", activebackground="#14171c", activeforeground="#eef0f3", bd=0, cursor="hand2",
+                  command=lambda: self.log_now("#add")).pack(pady=(6, 0))
         self.note = tk.Label(box, text="", font=("Segoe UI", 12), fg="#9aa3b0", bg="#14171c")
         self.note.pack(pady=(6, 0))
         tk.Frame(box, bg="#2a2f38", height=1, width=560).pack(pady=(30, 24))
@@ -183,7 +186,7 @@ class Overlay:
         win.focus_force()
         self._keep_on_top()
 
-    def log_now(self):
+    def log_now(self, suffix=""):
         """Open Med Check and stay out of the way for a few minutes so the session can be done here."""
         if not self.current:
             return
@@ -195,7 +198,7 @@ class Overlay:
             return
         try:
             import webbrowser
-            webbrowser.open(SITE_URL)
+            webbrowser.open(SITE_URL + suffix)
         except Exception:
             pass
 

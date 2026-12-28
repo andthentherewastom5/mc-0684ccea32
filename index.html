@@ -150,6 +150,10 @@
   ul.check { list-style: none; margin: 12px 0; padding: 0; }
   ul.check li { display: flex; align-items: center; gap: 12px; padding: 13px 14px; margin-bottom: 8px;
     border-radius: 14px; background: var(--card); border: 1px solid var(--line); font-weight: 650; }
+  ul.check li { cursor: pointer; user-select: none; -webkit-user-select: none; touch-action: manipulation; }
+  ul.check li.fixed { cursor: default; }
+  ul.check li:active:not(.fixed) { transform: scale(.985); }
+  ul.check li:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   ul.check li .tickbox { flex: none; width: 26px; height: 26px; border-radius: 50%; border: 2px solid var(--line); display: grid; place-items: center; color: transparent; }
   ul.check li .tickbox svg { width: 15px; height: 15px; }
   ul.check li .name { flex: 1; }
@@ -469,10 +473,10 @@ function touchCfg() { cfg.cfgUpdated = Date.now(); saveCfg(); }
 const modOf = e => e.mod || e.endedAt || e.startedAt || 0;
 const packSession = e => ({ id: e.id, d: e.doseId, k: e.occKey, a: e.startedAt, b: e.endedAt, st: e.status === 'complete' ? 1 : 0,
   w: e.wrong && e.wrong.length ? e.wrong : undefined, e: e.edited ? 1 : undefined, h: e.byHand ? 1 : undefined, m: modOf(e),
-  c: e.hasClip || e.remoteClip ? 1 : undefined, i: (e.items || []).map(i => [i.key, i.qty, i.scannedAt || 0]), g: Date.now() - e.startedAt < 2 * 24 * HOUR ? e.diag : undefined });
+  c: e.hasClip || e.remoteClip ? 1 : undefined, i: (e.items || []).map(i => i.how ? [i.key, i.qty, i.scannedAt || 0, i.how] : [i.key, i.qty, i.scannedAt || 0]), g: Date.now() - e.startedAt < 2 * 24 * HOUR ? e.diag : undefined });
 const unpackSession = r => ({ id: r.id, doseId: r.d, occKey: r.k, startedAt: r.a, endedAt: r.b, status: r.st ? 'complete' : 'abandoned', wrong: r.w || [],
   edited: !!r.e, byHand: !!r.h, mod: r.m, hasClip: false, remoteClip: !!r.c,
-  diag: r.g, items: (r.i || []).map(x => ({ key: x[0], name: medName(x[0]), qty: x[1], scannedAt: x[2] || null })) });
+  diag: r.g, items: (r.i || []).map(x => ({ key: x[0], name: medName(x[0]), qty: x[1], scannedAt: x[2] || null, how: x[3] })) });
 const delSession = id => tx('sessions', 'readwrite', st => st.delete(id));
 function addTomb(id) { (cfg.tombs = cfg.tombs || []).push({ id, at: Date.now() }); saveCfg(); }
 
@@ -671,6 +675,7 @@ async function renderLog() {
     const s = r.s, ok = s.status === 'complete';
     const bits = [(ok ? 'Taken ' : 'Abandoned ') + hm(when) + (ymd(when) > r.day ? ' (after midnight)' : '')];
     if (s.byHand) bits.push('added by hand'); else { if (s.endedAt) bits.push(dur(s.endedAt - s.startedAt)); if (s.edited) bits.push('edited'); }
+    const tapped = (s.items || []).filter(i => i.how === 'tap' || i.how === 'told').length; if (tapped) bits.push(tapped === s.items.length ? 'ticked by tapping' : tapped + ' of ' + s.items.length + ' ticked by tapping');
     if (s.wrong && s.wrong.length) bits.push('wrong box shown: ' + esc(s.wrong.join(', ')));
     if (s.clipExpired) bits.push('recording expired'); else if (!s.hasClip && s.remoteClip) bits.push('recording on other device');
     html += '<div class="entry ' + (ok ? 'ok' : 'warn') + '"><span class="ico">' + (ok ? ICO.tick : ICO.dash) + '</span><div class="what">' + title + '<span>' + bits.join(' · ') + '</span></div><div class="acts">' +
@@ -757,7 +762,7 @@ async function renderSetup() {
     html += '<div class="medrow"><div style="flex:1;min-width:200px"><strong>' + esc(names[k]) + '</strong>' +
       '<input type="text" data-words="' + esc(k) + '" value="' + esc(md.words || names[k]) + '" style="margin-top:6px"' + (md.manual ? ' disabled' : '') + '></div>' +
       '<div class="actions">' +
-      '<label class="tick" style="margin:0"><input type="checkbox" data-manual="' + esc(k) + '"' + (md.manual ? ' checked' : '') + '><span>Confirm by tapping instead</span></label></div>' +
+      '<label class="tick" style="margin:0"><input type="checkbox" data-manual="' + esc(k) + '"' + (md.manual ? ' checked' : '') + '><span>Tap only (don\'t listen or look for this one)</span></label></div>' +
       ((md.said || []).length ? '<div class="muted" style="width:100%">Also heard as: ' + md.said.map(esc).join(', ') + ' <button class="link" data-unsaid="' + esc(k) + '">Forget</button></div>' : '') + '</div>';
   }
   if (keys.length) html += '<div style="margin-top:12px"><button class="btn" id="testread">Test with the camera</button></div>';
@@ -988,13 +993,25 @@ async function teachLook(key, name) {
 
 /* ---------- a dose session ---------- */
 let session = null, recorder = null, chunks = [], recTimer = null;
+/* Every medication can always be ticked by tapping its row, whatever voice and print are doing. A tick made by
+   tapping can be undone by tapping again; one confirmed by voice or print stays. */
+let restartScan = null;
+function tapItem(i) {
+  const it = session && session.items[i]; if (!it) return;
+  if (!it.scannedAt) { it.scannedAt = Date.now(); it.how = 'tap'; flash('ok', it.name + ' ticked'); }
+  else if (it.how === 'tap') { const wasAll = session.items.every(x => x.scannedAt); it.scannedAt = null; delete it.how; flash('', ''); if (wasAll && restartScan) restartScan(); }
+  else return;
+  afterScan(); drawTeach();
+}
 function drawChecklist() {
-  $('#checklist').innerHTML = session.items.map((it, i) => '<li class="' + (it.scannedAt ? 'done' : '') + '"><span class="tickbox">' + ICO.tick + '</span><span class="name">' + it.qty + ' × ' + esc(it.name) + '</span>' +
-    (it.scannedAt ? '<span class="mark">Confirmed</span>' : it.manual ? '<button class="btn" data-tick="' + i + '">Confirm</button>' : '<span class="mark">' + (voiceOn() && !(session && session.voiceOff) ? 'Say it or show it' : 'Show the print') + '</span>') + '</li>').join('');
-  document.querySelectorAll('[data-tick]').forEach(b => b.onclick = () => { session.items[+b.dataset.tick].scannedAt = Date.now(); afterScan(); });
+  const voice = voiceOn() && !session.voiceOff;
+  $('#checklist').innerHTML = session.items.map((it, i) => '<li role="button" tabindex="0" aria-pressed="' + !!it.scannedAt + '" data-tick="' + i + '" class="' + (it.scannedAt ? 'done' : '') + (it.scannedAt && it.how !== 'tap' ? ' fixed' : '') + '"><span class="tickbox">' + ICO.tick + '</span><span class="name">' + it.qty + ' × ' + esc(it.name) + '</span>' +
+    '<span class="mark">' + (it.scannedAt ? (it.how === 'tap' ? 'Tap to undo' : 'Confirmed') : it.manual ? 'Tap to tick' : voice ? 'Say, show or tap' : 'Show or tap') + '</span></li>').join('');
+  document.querySelectorAll('[data-tick]').forEach(b => { b.onclick = () => tapItem(+b.dataset.tick);
+    b.onkeydown = e => { if (e.key !== 'Enter' && e.key !== ' ') return; e.preventDefault(); const n = b.dataset.tick; tapItem(+n); const again = document.querySelector('[data-tick="' + n + '"]'); if (again) again.focus(); }; });
   const all = session.items.every(i => i.scannedAt);
   $('#camdone').disabled = !all;
-  $('#camhint').textContent = all ? 'All confirmed. Take them now on camera, then tap Finish.' : (voiceOn() && !session.voiceOff ? 'Hold each one up and say its name. Showing the printed side works too. ' : 'Hold each one still with the printed side facing the camera, in good light. ') + (session.sound ? 'Recording with sound.' : 'Recording without sound (no microphone).');
+  $('#camhint').textContent = all ? 'All confirmed. Take them now on camera, then tap Finish.' : (voiceOn() && !session.voiceOff ? 'Hold each one up and say its name, show the printed side, or tap it below. ' : 'Hold each one still with the printed side facing the camera, or tap it below. ') + (session.sound ? 'Recording with sound.' : 'Recording without sound (no microphone).');
 }
 function afterScan() { drawChecklist(); if (session && session.items.every(i => i.scannedAt)) { scanning++; $('#readout').textContent = ''; } }
 async function startSession(dose) {
@@ -1034,12 +1051,13 @@ async function startSession(dose) {
     if (item.scannedAt) return;
     item.scannedAt = Date.now(); item.how = how; item.score = score; flash('ok', item.name + ' confirmed'); afterScan();
   };
-  startScanning(key => onSeen(key, 'name'), text => { if (session) $('#readout').textContent = session.items.every(i => i.scannedAt) ? '' : 'Reading: ' + (normText(text).slice(0, 120) || '(no print seen yet)'); }, () => StripReader.stats.provider === 'wasm' ? 220 : 10, session.stats);
+  restartScan = () => startScanning(key => onSeen(key, 'name'), text => { if (session) $('#readout').textContent = session.items.every(i => i.scannedAt) ? '' : 'Reading: ' + (normText(text).slice(0, 120) || '(no print seen yet)'); }, () => StripReader.stats.provider === 'wasm' ? 220 : 10, session.stats);
+  restartScan();
   startListening(said => { if (!session) return; for (const key of matchSpoken(said, session.items.filter(i => !i.scannedAt && !i.manual).map(i => i.key))) onSeen(key, 'voice'); },
     said => { if (!session) return; if (said) { session.stats.said = (session.stats.said || []).concat([said]).slice(-12); session.heard = { text: said, at: Date.now() }; }
       $('#lookout').textContent = said ? 'Heard: ' + said.slice(-100) : ''; drawTeach(); },
     why => { if (!session) return; session.stats.voiceErr = why; session.voiceOff = true; drawChecklist();
-      $('#lookout').textContent = 'Spoken names cannot be heard here (' + why + '). Show the printed side to the camera instead.'; });
+      $('#lookout').textContent = 'Spoken names cannot be heard here (' + why + '). Show the printed side to the camera, or tap the medication.'; });
 }
 async function endSession(complete) {
   if (!session) return;
@@ -1075,7 +1093,7 @@ async function endSession(complete) {
 /* ---------- keeping up to date ---------- */
 /* Phones hold on to an old copy of the page. The app asks the site which version is current, and loads it when
    that is newer than the one running (never in the middle of a session). */
-const APP_VERSION = 25;
+const APP_VERSION = 26;
 async function checkUpdate() {
   if (session || $('#cam').classList.contains('open')) return;
   try {
